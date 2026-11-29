@@ -476,7 +476,18 @@ fn encodeGif(arena: std.mem.Allocator, canvas: *const GifCanvas) ![]u8 {
     std.mem.writeInt(u16, header[0..2], @intCast(gif_width), .little);
     std.mem.writeInt(u16, header[2..4], @intCast(gif_height), .little);
     try out.appendSlice(arena, &header);
-    try out.appendSlice(arena, &.{ 0xF7, 0x00, 0x00 });
+
+    // 逻辑屏幕描述符的 packed 字段：
+    // bit7 = 有全局调色板；bit6..4 = 颜色分辨率（7 = 8 位/通道）；
+    // bit2..0 = GCT 大小，表项数 = 2^(值+1)。
+    //
+    // ★ 这里曾经写成 `0xF7`（值 = 7 → 声明 **256** 个表项 = 768 字节），
+    // 但下面只写 8 个颜色（24 字节）→ 图像块 (0x2C) 紧跟着落在调色板应有的位置上，
+    // 整个 GIF 结构错位：浏览器/Pillow 都解不出像素，`<img>` 有尺寸却是**空白**
+    // （2026-11-29 实测：前端登录页验证码不显示，DOM 里 naturalWidth=90 但画面全白）。
+    // 8 色对应 值 = 2（2^3 = 8）。
+    const gct_size_field: u8 = 2;
+    try out.appendSlice(arena, &.{ 0x80 | (0x7 << 4) | gct_size_field, 0x00, 0x00 });
 
     const palette = [_][3]u8{
         .{ 255, 255, 255 },
@@ -638,4 +649,33 @@ test "zzig.web.captcha：GIF 方案输出 GIF89a 且 base64 可解码" {
     try decoder.decode(raw, rendered.base64);
     try testing.expect(std.mem.startsWith(u8, raw, "GIF89a"));
     try testing.expectEqual(@as(u8, 0x3B), raw[raw.len - 1]);
+}
+
+test "zzig.web.captcha：GIF 的全局调色板长度必须与 packed 声明一致" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const rendered = try renderBase64(arena.allocator(), "2345", .gif);
+    const decoder = std.base64.standard.Decoder;
+    const raw_len = try decoder.calcSizeForSlice(rendered.base64);
+    const raw = try arena.allocator().alloc(u8, raw_len);
+    try decoder.decode(raw, rendered.base64);
+
+    // 结构：6 字节签名 + 7 字节逻辑屏幕描述符（含 packed 字段） + GCT + 0x2C 图像描述符
+    const packed_field = raw[10];
+    try testing.expect(packed_field & 0x80 != 0); // 有 GCT
+    const gct_entries: usize = @as(usize, 1) << @as(u3, @truncate((packed_field & 0x07) + 1));
+    const gct_bytes = gct_entries * 3;
+    const image_descriptor_at = 13 + gct_bytes;
+    try testing.expectEqual(@as(u8, 0x2C), raw[image_descriptor_at]);
+
+    // 图像描述符里的宽高必须与逻辑屏幕一致（防止结构错位）
+    const screen_w = std.mem.readInt(u16, raw[6..8], .little);
+    const screen_h = std.mem.readInt(u16, raw[8..10], .little);
+    const w_at = image_descriptor_at + 5;
+    const h_at = image_descriptor_at + 7;
+    const img_w = std.mem.readInt(u16, raw[w_at..][0..2], .little);
+    const img_h = std.mem.readInt(u16, raw[h_at..][0..2], .little);
+    try testing.expectEqual(screen_w, img_w);
+    try testing.expectEqual(screen_h, img_h);
 }
