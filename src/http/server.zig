@@ -22,6 +22,7 @@ const builtin = @import("builtin");
 const head_parser = @import("head_parser.zig");
 const body_reader = @import("body_reader.zig");
 const compat = @import("../compat.zig");
+const fsio = @import("../file/fsio.zig");
 const socket_timeout = @import("../net/socket_timeout.zig");
 // 日志维度注入（Kind=W）：只读 threadlocal，开销可忽略
 const level = @import("../logs/level.zig");
@@ -92,6 +93,68 @@ pub fn installGracefulShutdown(server: *Server) void {
     };
     thread.detach();
     logger.info("[zzig.http] 已安装优雅退出：SIGTERM/SIGINT → 记日志并停止监听", .{});
+}
+
+/// 忽略 SIGPIPE（POSIX；幂等）。
+///
+/// 为什么需要：静态资源用内核 `sendfile(2)` 直出，对端提前关连接时内核向进程发
+/// SIGPIPE，默认动作是**终止进程**（一次断网就能把服务打死）。忽略后由
+/// `sendfile` 的返回值（`EPIPE`/`ECONNRESET`）体现，连接层正常收尾。
+pub fn installIgnoreSigpipe() void {
+    if (comptime builtin.os.tag == .windows) return;
+    const act = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
+}
+
+const SendFileKernelResult = enum { done, unavailable };
+
+/// 内核零拷贝：文件 → socket，全程不经过用户态内存（Linux `sendfile(2)`）。
+///
+/// 为什么自己写：std 0.17 的 `Io` 后端里 `netWriteFile` 一律返回 `Unimplemented`
+/// （`Io/Threaded.zig`、`Io/Uring.zig` 都是 TODO），所以 `Writer.sendFile` 走不通；
+/// 而静态资源本就不该「读进应用内存再写回 socket」——应用只负责判类型/鉴权/设头。
+///
+/// 返回 `.unavailable` 仅当**一个字节都没发**（非 Linux、或首次调用即被拒），
+/// 调用方据此回退到用户态中继，绝不出现「发了一半再换路径」的错位。
+fn sendFileKernel(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileKernelResult {
+    if (comptime builtin.os.tag != .linux) return .unavailable;
+
+    const sock = sw.stream.socket.handle;
+    var off: i64 = 0;
+    var remaining: u64 = len;
+    while (remaining > 0) {
+        // 单次上限 1 GiB：`sendfile` 的 count 在同一时刻只受内核 pipe/页限制，
+        // 这里给一个稳妥上界，超过就分段继续。
+        const chunk: usize = @intCast(@min(remaining, @as(u64, 1) << 30));
+        const rc = std.os.linux.sendfile(sock, file.handle, &off, chunk);
+        // 0.17 的 linux 系统调用返回「原样 usize」（成功是字节数，失败是负 errno）
+        const signed: isize = @bitCast(rc);
+        if (signed < 0) {
+            const e: std.os.linux.E = @fromBackingInt(@intCast(-signed));
+            switch (e) {
+                .INTR => continue,
+                // 非阻塞 socket 写满：等可写再继续（有上限，不会无限等）
+                .AGAIN => {
+                    var fds = [1]std.posix.pollfd{.{ .fd = sock, .events = std.posix.POLL.OUT, .revents = 0 }};
+                    _ = std.posix.poll(&fds, 30_000) catch {};
+                    continue;
+                },
+                // 对端断开：该发的已经发了，交给连接层关闭（后续写入会失败）
+                .PIPE, .CONNRESET => return .done,
+                // 一个字节都没发就失败 → 让调用方回退；否则只能就此收尾
+                else => return if (off == 0) .unavailable else .done,
+            }
+        }
+        const n: usize = @intCast(signed);
+        if (n == 0) return .done;
+        off += @intCast(n);
+        remaining -= n;
+    }
+    return .done;
 }
 
 // ————— 轻量退出日志（不等待在途请求）—————
@@ -397,6 +460,10 @@ pub const Server = struct {
     /// 阻塞跑监听循环（调用方决定放主线程还是子线程）。
     /// `host` 必须是 IP 字面量；绑不上会返回错误（调用方决定重试还是 SKIP）。
     pub fn run(self: *Server, host: []const u8, port: u16) !void {
+        // 静态资源走内核 `sendfile(2)` 直出：对端提前断开时内核会发 SIGPIPE，
+        // 默认动作是**杀掉进程** —— 服务端必须先忽略它（写失败由返回值体现）。
+        installIgnoreSigpipe();
+
         const address = try std.Io.net.IpAddress.parse(host, port);
         var listener = try address.listen(self.io, .{ .reuse_address = true });
 
@@ -879,37 +946,29 @@ pub const Server = struct {
             // **这个缓冲必须堆分配**：写成 `var read_buf: [32 * 1024]u8` 会让 Zig 在函数入口
             // 就为整个 `handleOne` 预留 32 KiB 栈 —— 即使走的是非文件分支，每个连接协程也要吃满，
             // 实测把每连接内存顶到 53 KB（与 128 KiB / 32 KiB 栈上限无关）。
+
+            // ---- 1) 内核零拷贝直出（静态资源的默认路径）----
+            //
+            // 静态资源本来就不该「读进应用内存再写回 socket」：内核能在 file→socket 之间
+            // 直接搬运（Linux `sendfile(2)`），用户态只负责判类型/鉴权/设头。
+            // 头必须先冲出去：此后正文直接交给内核，不再经过 `sw` 的缓冲。
+            try sw.interface.flush();
+            if (sendFileKernel(sw, file_body.file, file_body.length) == .done) return keep;
+
+            // ---- 2) 回退：用户态中继（非 Linux，或内核路径在零字节时就不可用）----
+            //
+            // 这里**不再用 `file.reader(io, read_buf)`**：把同一块 32 KB 既当 reader 的
+            // 内部缓冲又当读取目标，std 会走 `@memcpy(dest, r.buffered())` —— 源与目标别名，
+            // ReleaseSafe 直接 panic（`@memcpy arguments alias`），ReleaseFast 是 UB：
+            // 2026-11-30 线上表现为「1.4 MB 的 JS 每隔一个 32 KB 块重复、其余块丢失」，
+            // 浏览器报 `Uncaught SyntaxError: Unexpected token '}'`（磁盘文件本身完好）。
+            // 直接用 `file.readStreaming` 读进 read_buf：零别名、零额外拷贝。
             const read_buf = try self.gpa.alloc(u8, 32 * 1024);
             defer self.gpa.free(read_buf);
-            var file_reader = file_body.file.reader(self.io, read_buf);
             var remaining = file_body.length;
-            var zero_copy = true;
             while (remaining > 0) {
-                if (zero_copy) {
-                    const n = sw.interface.sendFile(&file_reader, .limited64(remaining)) catch |e| switch (e) {
-                        error.Unimplemented => {
-                            zero_copy = false;
-                            continue;
-                        },
-                        error.EndOfStream => break,
-                        else => return e,
-                    };
-                    if (n == 0) {
-                        // 有些 `std.Io` 后端（zio 的 Windows IOCP / Linux io_uring）对
-                        // 「文件 → socket」的零拷贝**不报 `Unimplemented`，而是返回 0**。
-                        // 以前这里直接 `break`，结果 `content-length` 已声明、body 一个字节都没发 ——
-                        // 2026-11-24 线上表现为「静态资源 200 但内容为空」（登录页无样式）。
-                        // 改为切到读-写循环再试一次；回退路径也读到 0 才是真的文件被截断。
-                        zero_copy = false;
-                        continue;
-                    }
-                    remaining -= n;
-                    continue;
-                }
-
                 const want: usize = @intCast(@min(remaining, read_buf.len));
-                // `readSliceShort` 内部已把 EOF 表示为「返回 0」，只报 ReadFailed
-                const n = try file_reader.interface.readSliceShort(read_buf[0..want]);
+                const n = fsio.readChunk(self.io, file_body.file, read_buf[0..want]) catch |e| return e;
                 if (n == 0) break;
                 try sw.interface.writeAll(read_buf[0..n]);
                 remaining -= n;
@@ -1406,6 +1465,143 @@ test "HTTP 服务端：文件流式响应（真 socket，GET + HEAD）" {
         try testing.expect(ctx.ok);
         std.debug.print("[http] 文件流式端到端 OK：GET + HEAD 均通过（HEAD 收到 {d} 字节）\n", .{got});
     }
+}
+
+// 回归 2026-11-30：**大文件**流式响应必须逐字节一致。
+//
+// 原来 `file.reader(io, read_buf)` 把同一块 32 KB 内存既当 reader 的内部缓冲、
+// 又当 `readSliceShort` 的目标 —— std 内部走 `@memcpy(dest, r.buffered())`，
+// 源与目标别名：ReleaseSafe 直接 panic（`@memcpy arguments alias`），
+// ReleaseFast 是 UB，线上表现为 1.4 MB 的 JS「每隔一个 32 KB 块重复、其余块丢失」，
+// 浏览器报 `Uncaught SyntaxError: Unexpected token '}'`（磁盘文件本身完好）。
+// 文件必须 **大于 32 KB** 才会走多轮缓冲，小文件测不出来。
+test "HTTP 服务端：大文件流式响应逐字节一致（read_buf 不与 reader 缓冲别名）" {
+    const size = 200 * 1024;
+    const Ctx = struct {
+        server: std.Io.net.Server,
+        io: std.Io,
+        impl: Server,
+        path: []const u8,
+        len: usize,
+        ok: bool = false,
+
+        fn handler(raw: *anyopaque, _: RequestView, _: std.mem.Allocator) anyerror!Reply {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const file = try std.Io.Dir.cwd().openFile(self.io, self.path, .{});
+            return .{
+                .content_type = "application/octet-stream",
+                .file = .{ .file = file, .length = self.len },
+            };
+        }
+
+        fn serve(self: *@This()) void {
+            const stream = self.server.accept(self.io) catch return;
+            defer stream.close(self.io);
+            self.impl.serveOne(stream) catch |e| {
+                std.debug.print("[FAIL] serveOne（大文件流）：{s}\n", .{@errorName(e)});
+                return;
+            };
+            self.ok = true;
+        }
+    };
+
+    const io = compat.currentIo();
+    const path = try std.fmt.allocPrint(testing.allocator, ".zig-cache/tmp/http-stream-big-{d}.bin", .{compat.nanoTimestamp()});
+    defer testing.allocator.free(path);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    // 造一份可校验的内容（每个字节都不同位置不同值，重复/丢块一眼看得出）
+    const data = try testing.allocator.alloc(u8, size);
+    defer testing.allocator.free(data);
+    for (data, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+    {
+        var file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, data);
+    }
+
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const sio = threaded.io();
+
+    var port: u16 = 39381;
+    var bound: ?std.Io.net.Server = null;
+    while (port < 39400) : (port += 1) {
+        const addr = std.Io.net.IpAddress.parse("127.0.0.1", port) catch continue;
+        bound = addr.listen(sio, .{ .reuse_address = true }) catch continue;
+        break;
+    }
+    const listener = bound orelse {
+        std.debug.print("[SKIP] 39381-39399 端口均不可用，跳过大文件流式用例\n", .{});
+        return;
+    };
+
+    var ctx = Ctx{
+        .server = listener,
+        .io = sio,
+        .impl = .{ .gpa = testing.allocator, .io = sio, .ctx = undefined, .handler = Ctx.handler },
+        .path = path,
+        .len = size,
+    };
+    ctx.impl.ctx = @ptrCast(&ctx);
+    defer ctx.server.deinit(sio);
+
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", port);
+    const resp = try testing.allocator.alloc(u8, size + 8192);
+    defer testing.allocator.free(resp);
+
+    const th = try std.Thread.spawn(.{}, Ctx.serve, .{&ctx});
+    const stream = std.Io.net.IpAddress.connect(&address, io, .{ .mode = .stream, .protocol = .tcp }) catch |e| {
+        th.join();
+        std.debug.print("[SKIP] 本机回环 TCP 不可用：{s}\n", .{@errorName(e)});
+        return;
+    };
+    defer stream.close(io);
+
+    var cw_buf: [2048]u8 = undefined;
+    var cw = stream.writer(io, &cw_buf);
+    try cw.interface.writeAll("GET /big HTTP/1.1\r\nHost: x\r\n\r\n");
+    try cw.interface.flush();
+
+    var cr_buf: [8192]u8 = undefined;
+    var cr = stream.reader(io, &cr_buf);
+    var got: usize = 0;
+    var hdr_end: ?usize = null;
+    var rounds: usize = 0;
+    while (rounds < 4096) : (rounds += 1) {
+        if (got == resp.len) break;
+        const n = cr.interface.readSliceShort(resp[got..]) catch break;
+        if (n == 0) break;
+        got += n;
+        if (hdr_end == null) hdr_end = std.mem.indexOf(u8, resp[0..got], "\r\n\r\n");
+        if (hdr_end) |h| {
+            if (got >= h + 4 + size) break;
+        }
+    }
+    th.join();
+
+    const h = hdr_end orelse {
+        std.debug.print("[FAIL] 大文件流：没收到完整响应头（收到 {d} 字节）\n", .{got});
+        return error.TestUnexpectedResult;
+    };
+    const body_from = h + 4;
+    const body_got = if (got > body_from) got - body_from else 0;
+
+    try testing.expect(ctx.ok);
+    try testing.expect(std.mem.indexOf(u8, resp[0..h], "200") != null);
+    try testing.expect(std.mem.indexOf(u8, resp[0..h], "content-length: 204800") != null);
+
+    if (body_got != size or !std.mem.eql(u8, resp[body_from .. body_from + size], data)) {
+        // 定位第一个不一致的字节，报「块号」，重复/丢块一眼可判
+        var first: usize = 0;
+        while (first < @min(body_got, size) and resp[body_from + first] == data[first]) : (first += 1) {}
+        std.debug.print(
+            "[FAIL] 大文件流：正文 {d} 字节（应 {d}），首处不一致在 {d}（32 KB 块 #{d}）\n",
+            .{ body_got, size, first, first / (32 * 1024) },
+        );
+        return error.TestUnexpectedResult;
+    }
+    std.debug.print("[http] 大文件流式 OK：{d} 字节逐字节一致\n", .{size});
 }
 
 /// keep-alive 用例共用的服务端骨架：真监听 + 单连接跑到 `serveWithLimit`。

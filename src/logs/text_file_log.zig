@@ -56,6 +56,15 @@ pub const Options = struct {
     user_name: []const u8 = "",
     /// 临时目录（`#TempPath`）；留空则跳过该行
     temp_path: []const u8 = "",
+    /// 打开**已存在**的当天日志文件时，是否再写一份文件头。
+    ///
+    /// 默认 `true`：每次进程启动（以及 logger 配置热加载重建 sink 时）都会在日志里
+    /// 留一段 `#Software / #ProcessID / #Date / #Fields` 头，作为「这是哪一次运行」的分界
+    /// —— 否则同一天里几次重启的日志首尾相接，分不清哪天哪次启动。
+    ///
+    /// 对齐 C# NewLife：`Log/` 里每次运行都有独立的一段头部（`#Date` + `#Fields`），
+    /// 运维据此判断「服务有没有重启过、跑的是哪个进程」。
+    head_on_open: bool = true,
 };
 
 pub const TextFileLog = struct {
@@ -175,14 +184,19 @@ pub const TextFileLog = struct {
 
         var f = try fsio.cwd().createFile(self.io, full, .{ .truncate = false });
         const len = f.length(self.io) catch 0;
-        if (len == 0) {
+        // 打开后定位一次到末尾：之后所有写入都是顺序追加，
+        // 避免每条日志都 length()+seek（那是写线程的主要开销）。
+        if (len > 0) self.io.vtable.fileSeekTo(self.io.userdata, f, len) catch {};
+
+        // 文件头：新文件必写；**已存在的当天文件在进程启动时也写一次**
+        // （`force_open` 只有 `init` 会传），每次重启在日志里都有分界。
+        if (len == 0 or (force_open and self.opts.head_on_open)) {
+            // 追加场景先空一行，与上一轮运行的日志分开
+            if (len > 0) f.writeStreamingAll(self.io, "\r\n") catch {};
             const header = try self.renderHeader();
             defer self.gpa.free(header);
             f.writeStreamingAll(self.io, header) catch {};
         }
-        // 打开后定位一次到末尾：之后所有写入都是顺序追加，
-        // 避免每条日志都 length()+seek（那是写线程的主要开销）。
-        if (len > 0) self.io.vtable.fileSeekTo(self.io.userdata, f, len) catch {};
 
         if (self.file_name) |old| self.gpa.free(old);
         self.file_name = name;
@@ -413,6 +427,77 @@ test "text log: 行格式字段" {
     try testing.expect(text.len >= 22);
 }
 
+test "text log: 每次 init 都在当天文件里补一份文件头（重启分界）" {
+    const io = std.testing.io;
+    const gpa = testing.allocator;
+
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/textlog-head-{d}", .{nowMillis(io)});
+    defer gpa.free(dir);
+    fsio.makePath(io, dir) catch {};
+
+    var date_buf: [10]u8 = undefined;
+    try formatDate(&date_buf, nowMillis(io));
+    const name = try std.fmt.allocPrint(gpa, "{s}.log", .{date_buf});
+    defer gpa.free(name);
+    const full = try std.fs.path.join(gpa, &.{ dir, name });
+    defer gpa.free(full);
+
+    // 从干净状态开始（同一天里可能已有上一轮的文件）
+    std.Io.Dir.cwd().deleteFile(io, full) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, full) catch {};
+
+    // 模拟「进程启动两次」：每次新建 sink → 各写一行
+    var round: u32 = 0;
+    while (round < 2) : (round += 1) {
+        var log = try TextFileLog.init(io, gpa, .info, .{ .dir = dir, .use_console = false });
+        defer log.deinit();
+        log.info("round {d}", .{round});
+    }
+
+    const bytes = try fsio.readFileAlloc(io, gpa, full, 1 << 20);
+    defer gpa.free(bytes);
+
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "#Software: "));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "#Fields: "));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "#Date: "));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "round "));
+}
+
+test "text log: 关闭 head_on_open 时不重复写头（老行为可选）" {
+    const io = std.testing.io;
+    const gpa = testing.allocator;
+
+    const dir = try std.fmt.allocPrint(gpa, ".zig-cache/tmp/textlog-nohead-{d}", .{nowMillis(io)});
+    defer gpa.free(dir);
+    fsio.makePath(io, dir) catch {};
+
+    var date_buf: [10]u8 = undefined;
+    try formatDate(&date_buf, nowMillis(io));
+    const name = try std.fmt.allocPrint(gpa, "{s}.log", .{date_buf});
+    defer gpa.free(name);
+    const full = try std.fs.path.join(gpa, &.{ dir, name });
+    defer gpa.free(full);
+
+    std.Io.Dir.cwd().deleteFile(io, full) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, full) catch {};
+
+    var round: u32 = 0;
+    while (round < 2) : (round += 1) {
+        var log = try TextFileLog.init(io, gpa, .info, .{
+            .dir = dir,
+            .use_console = false,
+            .head_on_open = false,
+        });
+        defer log.deinit();
+        log.info("round {d}", .{round});
+    }
+
+    const bytes = try fsio.readFileAlloc(io, gpa, full, 1 << 20);
+    defer gpa.free(bytes);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "#Software: "));
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "round "));
+}
+
 // ============ 文件头所需系统信息（能拿到才输出，拿不到就省略）============
 
 /// 去掉路径尾部路径分隔符（`C:\a\` → `C:\a`），避免 `#BaseDirectory: C:\a\\`。
@@ -422,10 +507,11 @@ fn trimSep(p: []const u8) []const u8 {
     return s;
 }
 
-/// 当前进程 id（Windows 取真实 pid；其它平台返回 0，调用方输出时如实体现）。
+/// 当前进程 id（Windows / Linux 取真实 pid；其它平台返回 0，调用方输出时如实体现）。
 fn currentProcessId() u32 {
     return switch (builtin.os.tag) {
         .windows => @intCast(std.os.windows.GetCurrentProcessId()),
+        .linux => @intCast(std.os.linux.getpid()),
         else => 0,
     };
 }
