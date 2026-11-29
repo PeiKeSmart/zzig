@@ -762,7 +762,11 @@ pub const Server = struct {
     fn bodyLimitFor(self: *const Server, path: []const u8) usize {
         if (self.opts.max_body_upload > 0) {
             for (self.opts.upload_prefixes) |prefix| {
-                if (prefix.len > 0 and std.mem.startsWith(u8, path, prefix)) return self.opts.max_body_upload;
+                // ★ 前缀按**大小写不敏感**比对：前端写 `api/v1/Upgrade/upload`、
+                // 服务端配置常写 `/api/V1/...`，只按原样比会把「上传」判成普通请求
+                // → 3.7 MB 的升级包被 1 MB 上限截断，表现为「服务器关闭了连接」。
+                if (prefix.len > 0 and path.len >= prefix.len and
+                    std.ascii.eqlIgnoreCase(path[0..prefix.len], prefix)) return self.opts.max_body_upload;
             }
         }
         return self.opts.max_body;
@@ -890,6 +894,15 @@ pub const Server = struct {
             if (maybe) |reply| {
                 try self.writeReply(sw, reply, null, self.headerOptions(false), false);
                 return false;
+            }
+        }
+
+        // `Expect: 100-continue`（curl 上传大 body、.NET HttpWebRequest 默认都会发）：
+        // 不回 100 的话客户端会一直等，超时后表现为「服务器关闭了本应保持活动的连接」。
+        if (headerValue(header_list.items, "expect")) |value| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, value, " \t"), "100-continue")) {
+                try sw.interface.writeAll("HTTP/1.1 100 Continue\r\n\r\n");
+                try sw.interface.flush();
             }
         }
 
