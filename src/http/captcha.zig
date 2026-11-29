@@ -118,29 +118,17 @@ pub const Store = struct {
     }
 
     /// 签发一份验证码：返回 `id`（放 Cookie）与 `answer`（渲染到 SVG）。
+    ///
+    /// ★ **不提供固定答案入口**：验证码一旦可被指定，就等于没有验证码
+    /// （2026-11-29 用户明确要求「不能有任何固定码这种，有风险」）。
+    /// 自动化测试/回归需要拿到答案时，用 `peek(id, now_ms)`（调用方必须自己限权）。
     pub fn issue(self: *Store, arena: std.mem.Allocator, now_ms: i64) !Issue {
-        return self.issueWithCode(arena, now_ms, null);
-    }
-
-    /// 签发一份验证码，可指定固定答案（**仅自动化测试/回归**；生产传 `null`）。
-    pub fn issueWithCode(self: *Store, arena: std.mem.Allocator, now_ms: i64, fixed_code: ?[]const u8) !Issue {
         const rand = csprng();
         var code: [16]u8 = undefined;
         const len = @min(self.opts.length, code.len);
         const alphabet = if (self.opts.charset.len > 0) self.opts.charset else charset;
-        if (fixed_code) |fixed| {
-            const trimmed = std.mem.trim(u8, fixed, " \t\r\n");
-            if (trimmed.len == len) {
-                @memcpy(code[0..len], trimmed);
-            } else {
-                for (code[0..len]) |*c| {
-                    c.* = std.ascii.toUpper(alphabet[rand.uintLessThan(usize, alphabet.len)]);
-                }
-            }
-        } else {
-            for (code[0..len]) |*c| {
-                c.* = std.ascii.toUpper(alphabet[rand.uintLessThan(usize, alphabet.len)]);
-            }
+        for (code[0..len]) |*ch| {
+            ch.* = std.ascii.toUpper(alphabet[rand.uintLessThan(usize, alphabet.len)]);
         }
 
         var id_bytes: [16]u8 = undefined;
@@ -194,6 +182,21 @@ pub const Store = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         return self.entries.count();
+    }
+
+    /// 读取某 id 当前待校验的答案（**不消费**）。
+    ///
+    /// 用途：运维诊断 / 自动化回归需要知道本次签发的字符。
+    /// ★ 调用方**必须**自己限权（本项目只给 `AdminToken` 持有者用的诊断接口，
+    /// 因为 AdminToken 本身已是超管级凭据，不会额外降低安全性）；
+    /// 绝不能挂到无鉴权的公开接口上。
+    pub fn peek(self: *Store, arena: std.mem.Allocator, id: []const u8, now_ms: i64) ?[]const u8 {
+        if (id.len == 0) return null;
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const entry = self.entries.get(id) orelse return null;
+        if (now_ms > entry.expires_ms) return null;
+        return arena.dupe(u8, entry.answer) catch null;
     }
 
     /// C# 口径的可重试校验：匹配且 `consume=true` 时才删除；不匹配**保留**，
@@ -348,12 +351,12 @@ pub const IssueImage = struct {
     base64: []const u8,
 };
 
-pub fn issueImage(self: *Store, arena: std.mem.Allocator, now_ms: i64, fixed_code: ?[]const u8) !IssueImage {
-    const issue = try self.issueWithCode(arena, now_ms, fixed_code);
-    const rendered = try renderBase64(arena, issue.code, self.opts.renderer);
+pub fn issueImage(self: *Store, arena: std.mem.Allocator, now_ms: i64) !IssueImage {
+    const issue_ = try self.issue(arena, now_ms);
+    const rendered = try renderBase64(arena, issue_.code, self.opts.renderer);
     return .{
-        .id = issue.id,
-        .code = issue.code,
+        .id = issue_.id,
+        .code = issue_.code,
         .mime = rendered.mime,
         .base64 = rendered.base64,
     };
@@ -619,20 +622,46 @@ test "zzig.web.captcha：SVG 含字符且为合法开头" {
     try testing.expect(std.mem.indexOf(u8, svg, ">M<") != null);
 }
 
-test "zzig.web.captcha：固定答案 + 可重试校验（错误不消耗，成功才删除）" {
+test "zzig.web.captcha：可重试校验（错误不消耗，成功才删除）" {
     var store = Store.init(testing.allocator, .{ .charset = digits });
     defer store.deinit();
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
 
-    const issue = try store.issueWithCode(arena.allocator(), 1_000_000, "2345");
-    try testing.expectEqualStrings("2345", issue.code);
-    try testing.expect(!store.verify(issue.id, "9999", 1_000_001, true));
+    const issue = try store.issue(arena.allocator(), 1_000_000);
+    // 答案只能通过 peek 取得（没有固定码入口）
+    const answer = store.peek(arena.allocator(), issue.id, 1_000_001) orelse
+        return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(issue.code, answer);
+
+    const wrong = if (std.mem.eql(u8, answer, "0000")) "1111" else "0000";
+    try testing.expect(!store.verify(issue.id, wrong, 1_000_001, true));
     // 错误一次后仍可用正确值（C# 缓存不删的语义）
-    try testing.expect(store.verify(issue.id, "2345", 1_000_002, true));
+    try testing.expect(store.verify(issue.id, answer, 1_000_002, true));
     // 成功后已消费
-    try testing.expect(!store.verify(issue.id, "2345", 1_000_003, false));
+    try testing.expect(!store.verify(issue.id, answer, 1_000_003, false));
+}
+
+test "zzig.web.captcha：不提供固定答案入口，peek 过期后返回 null" {
+    var store = Store.init(testing.allocator, .{ .charset = digits, .ttl_seconds = 1 });
+    defer store.deinit();
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    const issue = try store.issue(arena.allocator(), 1_000_000);
+    try testing.expect(store.peek(arena.allocator(), issue.id, 1_000_500) != null);
+    try testing.expect(store.peek(arena.allocator(), issue.id, 1_002_000) == null);
+    // 两次签发必须是不同答案（否则就是"固定码"）
+    const second = try store.issue(arena.allocator(), 1_000_000);
+    var same: usize = 0;
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const a = try store.issue(arena.allocator(), 1_000_000);
+        if (std.mem.eql(u8, a.code, second.code)) same += 1;
+    }
+    try testing.expect(same < 4);
 }
 
 test "zzig.web.captcha：GIF 方案输出 GIF89a 且 base64 可解码" {
