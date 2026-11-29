@@ -30,6 +30,11 @@ pub const Style = struct {
     lowercase: bool = true,
     /// 是否去掉尾斜杠。
     strip_trailing_slash: bool = true,
+    /// 前缀后面允许的最大段数：
+    /// - `1`（默认）= `/category/{一段}`；
+    /// - `2` = `/category/{栏目}/{文章}`（层级型地址，如「栏目/文章」组合 URL）。
+    /// 超过就返回 `null`（不猜）。
+    max_depth: usize = 1,
 };
 
 const Marker = struct { at: usize, len: usize };
@@ -83,7 +88,11 @@ pub fn canonicalAlloc(
     const marker = markerAt(low, prefixes) orelse return null;
     const tail = low[marker.at + marker.len ..];
     if (tail.len == 0) return null;
-    if (std.mem.indexOfScalar(u8, tail, '/') != null) return null;
+    // 层级数：`/category/a` 是 1 段；`/category/a/b` 是 2 段（要求 `max_depth >= 2`）
+    const depth = 1 + std.mem.count(u8, tail, "/");
+    if (depth > style.max_depth) return null;
+    // 不允许空段（`/category/a//b`）
+    if (std.mem.indexOf(u8, tail, "//") != null) return null;
 
     // ④ 补/去后缀
     var out: []const u8 = low;
@@ -134,7 +143,9 @@ test "url_canon：补 .html / 去尾斜杠 / 转小写 / 语言前缀 / 不相�
         // 不猜的后缀 / 多余层级 / 前缀过长
         .{ .in = "/category/about-us.htm", .want = null },
         .{ .in = "/category/", .want = null },
+        // `max_depth = 1`（默认）时两层路径不管；见下一个用例
         .{ .in = "/category/a/b.html", .want = null },
+        .{ .in = "/category/a//b", .want = null },
         .{ .in = "/verylongprefix/category/x", .want = null },
     };
     for (cases) |case| {
@@ -146,6 +157,26 @@ test "url_canon：补 .html / 去尾斜杠 / 转小写 / 语言前缀 / 不相�
             try testing.expect(got == null);
         }
     }
+}
+
+test "url_canon：两层路径（max_depth = 2，选项型「栏目/文章」地址）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const prefixes = [_][]const u8{ "/category/", "/article/" };
+    const style = Style{ .max_depth = 2 };
+
+    // 补后缀 / 去尾斜杠 / 小写 / 语言前缀
+    try testing.expectEqualStrings("/category/about/team.html", (try canonicalAlloc(a, "/category/about/team", &prefixes, style)).?);
+    try testing.expectEqualStrings("/category/about/team.html", (try canonicalAlloc(a, "/category/About/Team/", &prefixes, style)).?);
+    try testing.expectEqualStrings("/en/category/about/team.html", (try canonicalAlloc(a, "/en/category/about/team", &prefixes, style)).?);
+    // 已规范 → null（不循环）
+    try testing.expect((try canonicalAlloc(a, "/category/about/team.html", &prefixes, style)) == null);
+    // 单层仍然正常
+    try testing.expectEqualStrings("/category/about.html", (try canonicalAlloc(a, "/category/about", &prefixes, style)).?);
+    // 超过两层 / 空段 不猜
+    try testing.expect((try canonicalAlloc(a, "/category/a/b/c", &prefixes, style)) == null);
+    try testing.expect((try canonicalAlloc(a, "/category/a//b", &prefixes, style)) == null);
 }
 
 test "url_canon：不带后缀的站点口径（suffix = \"\"）" {
