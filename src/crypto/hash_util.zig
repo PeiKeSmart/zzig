@@ -27,6 +27,18 @@ pub fn constantTimeEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
+/// 常量时间、**不区分大小写**的字符串比较（长度不同直接 false）。
+///
+/// 用于「运维手填的共享令牌」（如节点上报令牌 `X-Node-Token`）：历史上用
+/// `std.ascii.eqlIgnoreCase`（会短时间返回），换成等长逐字节比较后仍要保持原来的
+/// 「大小写不敏感」语义 —— 否则已部署客户端一改大小写就会 403。
+pub fn constantTimeEqlIgnoreCase(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= std.ascii.toLower(x) ^ std.ascii.toLower(y);
+    return diff == 0;
+}
+
 /// 业务签名口径（**C# `Array.Sort(StringComparer.Ordinal)` + 直接拼接 + SHA1**）：
 /// 各段按**字节序**升序排序后拼接，算 SHA1，输出小写 hex（栈上 40 字节，零分配）。
 ///
@@ -84,6 +96,14 @@ test "hash: sha256Hex 与常量时间比较" {
     try testing.expect(constantTimeEql("abcd", "abcd"));
     try testing.expect(!constantTimeEql("abcd", "abce"));
     try testing.expect(!constantTimeEql("ab", "abc"));
+}
+
+test "hash: constantTimeEqlIgnoreCase 保持大小写不敏感语义" {
+    try testing.expect(constantTimeEqlIgnoreCase("IoT-Node", "iot-node"));
+    try testing.expect(constantTimeEqlIgnoreCase("ABC", "abc"));
+    try testing.expect(!constantTimeEqlIgnoreCase("abc", "abd"));
+    try testing.expect(!constantTimeEqlIgnoreCase("ab", "abc"));
+    try testing.expect(constantTimeEqlIgnoreCase("", ""));
 }
 
 test "hash: sha1Canonical 与 C# 排序拼接口径一致" {
