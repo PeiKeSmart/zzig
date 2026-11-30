@@ -166,6 +166,15 @@ pub const pinyin = @import("text/pinyin.zig");
 /// 哈希小工具（SHA-256 十六进制、常量时间比较）
 pub const hash = @import("crypto/hash_util.zig");
 
+/// KeeLoq 分组密码（HCS30x 跳码遥控 / RKE：64 位密钥、528 轮；64 位分组与 32 位跳码两种口径）
+pub const keeloq = @import("crypto/keeloq.zig");
+
+/// 滚动码防重放校验器（配合 `keeloq`：前跳/迟到/重放/超窗/失败锁定；窗口位图零分配）
+pub const rolling = @import("crypto/rolling_code.zig");
+
+/// HCS30x 载荷层（明文 fix / 32 位跳码 / 判别位 / 计数器的拆分合并；不含 RF 时序与位序）
+pub const hcs30x = @import("crypto/hcs30x.zig");
+
 /// QR 码生成（纯 Zig，零依赖：容量选版 / 掩码 / SVG 渲染）
 pub const qr = @import("image/qr.zig");
 /// Data Matrix 生成（复用 `qr.Matrix` 与同一套 SVG 渲染口径）
@@ -467,6 +476,10 @@ test {
     _ = @import("http/dg_result.zig");
     _ = @import("crypto/rsa.zig");
     _ = @import("crypto/hash_util.zig");
+    _ = @import("crypto/keeloq.zig");
+    _ = @import("crypto/rolling_code.zig");
+    _ = @import("crypto/hcs30x.zig");
+    _ = @import("crypto/hcs30x_pwm.zig");
     _ = @import("file/glob.zig");
     _ = @import("file/fsio.zig");
     _ = @import("net/url.zig");

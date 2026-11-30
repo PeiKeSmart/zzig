@@ -120,32 +120,15 @@ const SendFileError = error{
 /// 静态资源直出方式（启动时打一行：一眼确认走了哪种内核零拷贝，不必逐条翻日志）。
 pub const sendfileBackend: []const u8 = switch (builtin.os.tag) {
     .linux => "sendfile(2)",
-    .windows => "TransmitFile",
+    .windows => "TransmitFile（AFD IOCTL_AFD_TRANSMIT_FILE）",
     .macos, .ios, .tvos, .watchos, .freebsd, .netbsd, .openbsd, .dragonfly => "sendfile(BSD)",
     else => "内嵌资源（该平台无文件直出）",
 };
 
-/// Windows：`mswsock.dll` 的 `TransmitFile`（= Windows 上的 sendfile，.NET Kestrel
-/// 的 `Socket.SendFileAsync` 底层就是它）。
-///
-/// 为什么不用 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_TRANSMITFILE)` 取指针：
-/// 那是为了兼容第三方 LSP 才需要的写法；只跑系统自带 TCP 提供者时直接链接 `mswsock` 更简单。
-/// `bytes_per_send = 0` 表示用提供者默认；`overlapped = null` 表示**同步**发送
-/// （本站是 thread-per-connection，阻塞语义正合适）。
-extern "mswsock" fn TransmitFile(
-    h_socket: usize, // SOCKET
-    h_file: std.os.windows.HANDLE,
-    bytes_to_write: std.os.windows.DWORD,
-    bytes_per_send: std.os.windows.DWORD,
-    // Zig 0.17 的 `std.os.windows` 没有 `OVERLAPPED` 结构体；只传 `null`（同步发送），
-    // 声明成 `?*anyopaque` 就够，不必为它手写一份 Win32 结构布局。
-    overlapped: ?*anyopaque,
-    transmit_buffers: ?*const anyopaque,
-    flags: std.os.windows.DWORD,
-) callconv(.winapi) std.os.windows.BOOL;
-
-extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
-extern "ws2_32" fn ioctlsocket(s: usize, cmd: c_int, argp: *u32) callconv(.winapi) c_int;
+// Windows 不链接任何 Winsock/mswsock 符号：Zig 0.17 的 socket 是直接 `NtCreateFile(\Device\Afd\Endpoint)`
+// 打开的 AFD 句柄（`std.Io.Threaded` 的 I/O 全走 `IOCTL_AFD_*`，进程从未调 WSAStartup）。
+// `mswsock!TransmitFile` 是 Winsock 外壳，传 AFD 句柄必失败（实测 FALSE + WSA 10093 WSANOTINITIALISED）；
+// 原生零拷贝要走 AFD 自己的 `IOCTL_AFD_TRANSMIT_FILE`（结构与 ioctl 码 std 已有，见 `sendFileWindows`）。
 
 /// BSD 系（macOS / FreeBSD…）的 `sendfile(2)`：**签名与 Linux 完全不同**
 /// （`len` 是 in/out 指针；返回 0 成功、-1 失败；`EAGAIN` 表示「已经发了一部分」）。
@@ -158,19 +141,16 @@ extern "c" fn sendfile(
     flags: c_int,
 ) c_int;
 
-/// 内核零拷贝：文件 → socket，全程不经过用户态内存。
+/// 文件 → socket 发送，**内核零拷贝**（文件内容不经过本进程内存）。
 ///
 /// - **Linux**：`sendfile(2)`
-/// - **Windows**：`TransmitFile`
+/// - **Windows**：`IOCTL_AFD_TRANSMIT_FILE`（AFD 原生，见 `sendFileWindows`）
 /// - **macOS / BSD**：`sendfile(2)`（BSD 签名）
 ///
-/// ★ **没有「回退用户态中继」这条路径**（用户口径 2026-11-30：「不能回退吧」）。
-/// 以前失败就退化成 32 KB `read` + `write` 循环：等于每个静态请求都把文件在用户态搬两遍，
-/// 而且那条路径还出过「每隔 32 KB 重复 / 其余块丢失」的事故。现在失败只有两种结局：
+/// ★ **没有任何用户态中继**：失败语义只有两种 ——
 /// 对端断开 → `PeerClosed`（静默关连接）；其余 → `SendFailed`（error 日志 + 关连接）。
-///
 /// 平台未适配时**编译期报错**，而不是悄悄退化成慢路径 —— 让问题在构建时暴露。
-fn sendFileKernel(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
+fn sendFile(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
     if (len == 0) return;
     switch (comptime builtin.os.tag) {
         .linux => return sendFileLinux(sw, file, len),
@@ -181,7 +161,7 @@ fn sendFileKernel(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) Se
                 "① 嵌入式 Linux（ARM / MIPS / RISC-V musl 等）直接用 `.linux` 分支的 sendfile(2)，无需改动；" ++
                 "② 无文件系统的 RTOS（FreeRTOS / Zephyr / RT-Thread 等）应把静态资源用 `StaticFiles.embed` 内嵌进固件" ++
                 "（@embedFile → 内存 → socket 直写，本来就不经过文件，天然零拷贝）；" ++
-                "③ 确实要新增平台时在 sendFileKernel 里加一个分支（写清该系统调用与失败语义）。" ++
+                "③ 确实要新增平台时在 sendFile 里加一个分支（写清该系统调用与失败语义）。" ++
                 "★ 绝不允许退回「用户态读文件再写 socket」——那是 2026-11-30 那次 1.4 MB JS 损坏事故的根源。",
         ),
     }
@@ -225,50 +205,116 @@ fn sendFileLinux(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) Sen
     }
 }
 
+/// AFD `IOCTL_AFD_TRANSMIT_FILE` 的入参结构（内核布局：64 字节，8 字节对齐）。
+///
+/// 为什么不用 `std.os.windows.AFD.TRANSMIT_FILE_INFO`：0.17.1 里它的 `FLAGS` 声明为
+/// `packed struct(ULONG)` 但字段只占 28 位，一引用就报
+/// “backing integer bit width does not match total bit width of fields”，编译不过。
+/// 这里按 `afd!AFD_TRANSMIT_FILE_INFO` 的原始布局重写，`Flags` 直接用 `ULONG`（本处只用全 0）。
+const AfdTransmitFileInfo = extern struct {
+    Offset: i64,
+    WriteLength: i64,
+    SendPacketLength: u32,
+    FileHandle: std.os.windows.HANDLE,
+    Head: ?*anyopaque,
+    HeadLength: u32,
+    Tail: ?*anyopaque,
+    TailLength: u32,
+    Flags: u32,
+};
+
+/// Windows：AFD 的 `IOCTL_AFD_TRANSMIT_FILE` —— **内核零拷贝**（文件由内核读并发到 socket，
+/// 不经过本进程内存），与 Winsock `TransmitFile` 是同一条内核路径。
+///
+/// 为什么不调 `mswsock!TransmitFile`：Zig 0.17 的 socket 是 `NtCreateFile` 直接打开的 AFD 句柄
+/// （`std.Io.Threaded` 全部 I/O 走 `IOCTL_AFD_*`，进程从未 `WSAStartup`），而 `TransmitFile` 是
+/// Winsock 外壳 —— 实测传 AFD 句柄返回 FALSE + **WSA 10093（WSANOTINITIALISED）**。直发 AFD ioctl
+/// 既保留零拷贝，又不引入 Winsock 依赖。
+///
+/// AFD 句柄是 `IO.ASYNCHRONOUS` 打开的，ioctl 可能返回 `PENDING`：用一次性通知事件等待完成，
+/// 完成状态与实发字节数在 `IO_STATUS_BLOCK`（`Information` = 已发字节，支持部分完成继续）。
+/// 文件被截断时返回 0，交给连接层关闭（content-length 早已声明）。
 fn sendFileWindows(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
     const windows = std.os.windows;
-    // 单次调用只能表达 DWORD 字节数；4 GiB 以上的静态文件不存在，超了直接报错（不回退）。
-    if (len > std.math.maxInt(windows.DWORD)) {
-        logger.err("[zzig.http] TransmitFile 单次上限 4 GiB，实际 {d} 字节：拒绝发送", .{len});
+    const ntdll = windows.ntdll;
+
+    if (len > std.math.maxInt(windows.LARGE_INTEGER)) {
+        logger.err("[zzig.http] AFD TransmitFile：Length 超出 LARGE_INTEGER，实际 {d} 字节：拒绝发送", .{len});
         return error.SendFailed;
     }
 
-    // Zig 的 `std.posix.fd_t` 在 Windows 上是 `HANDLE`（指针），POSIX 上是整数 —— 两种都兜住。
-    const raw_handle = sw.stream.socket.handle;
-    const sock: usize = switch (@typeInfo(@TypeOf(raw_handle))) {
-        .int => @intCast(raw_handle),
-        .pointer => @intFromPtr(raw_handle),
-        else => @compileError("socket handle 类型未知（既不是整数也不是指针）"),
-    };
+    // 完成事件：SYNCHRONIZE（本线程等）+ EVENT_MODIFY_STATE 0x0002（内核在 I/O 完成时要置位；
+    // 少给这一位会在 NtDeviceIoControlFile 的提交阶段直接 ACCESS_DENIED）。
+    var event: windows.HANDLE = undefined;
+    switch (ntdll.NtCreateEvent(&event, .{
+        .SPECIFIC = .{ .bits = 0x0002 },
+        .STANDARD = .{ .SYNCHRONIZE = true },
+    }, null, .Notification, .FALSE)) {
+        .SUCCESS => {},
+        else => |status| {
+            logger.err("[zzig.http] AFD TransmitFile：创建完成事件失败：{s}（{d} 字节未发送）", .{ @tagName(status), len });
+            return error.SendFailed;
+        },
+    }
+    defer _ = ntdll.NtClose(event);
 
-    // `TransmitFile` 同步模式要求 socket 是**阻塞**的。Zig 建的 socket 若不是，第一次会拿到
-    // `WSAEWOULDBLOCK`（此时**一个字节都还没发**）；把它切回阻塞再重试是安全的 ——
-    // 这是一次性的模式修正，不是「改走用户态」。
-    const WSAEWOULDBLOCK: c_int = 10035;
-    // `FIONBIO` = `_IOW('f', 126, u_long)` = 0x8004667E（按 signed long 传入）
-    const FIONBIO: c_int = @bitCast(@as(u32, 0x8004_667E));
-    var switched_blocking = false;
-
-    while (true) {
-        if (TransmitFile(sock, file.handle, @intCast(len), 0, null, null, 0) != .FALSE) return;
-        const err = WSAGetLastError();
-        if (err == WSAEWOULDBLOCK and !switched_blocking) {
-            switched_blocking = true;
-            var mode: u32 = 0; // 0 = 阻塞
-            if (ioctlsocket(sock, FIONBIO, &mode) != 0) {
-                logger.err(
-                    "[zzig.http] TransmitFile 失败，且无法把 socket 切回阻塞（ioctlsocket WSA error {d}）：{d} 字节未发送",
-                    .{ WSAGetLastError(), len },
-                );
-                return error.SendFailed;
-            }
-            continue;
-        }
-        logger.err(
-            "[zzig.http] TransmitFile 失败（WSA error {d}）：{d} 字节未发送；静态资源不做用户态回退",
-            .{ err, len },
+    const sock = sw.stream.socket.handle;
+    var off: u64 = 0;
+    while (off < len) {
+        var info: AfdTransmitFileInfo = .{
+            .Offset = @intCast(off),
+            .WriteLength = @intCast(len - off),
+            .SendPacketLength = 0,
+            .FileHandle = file.handle,
+            .Head = null,
+            .HeadLength = 0,
+            .Tail = null,
+            .TailLength = 0,
+            .Flags = 0,
+        };
+        var iosb: windows.IO_STATUS_BLOCK = undefined;
+        const status = ntdll.NtDeviceIoControlFile(
+            sock,
+            event,
+            null,
+            null,
+            &iosb,
+            windows.IOCTL.AFD.TRANSMIT_FILE,
+            &info,
+            @sizeOf(AfdTransmitFileInfo),
+            null,
+            0,
         );
-        return error.SendFailed;
+        switch (status) {
+            .SUCCESS => {},
+            .PENDING => switch (ntdll.NtWaitForSingleObject(event, .FALSE, null)) {
+                .WAIT_0 => {},
+                else => |wait| {
+                    // 必须先把在途 I/O 取消并等它真正结束，否则栈上的 `info`/`iosb` 会先失效。
+                    var cancel_iosb: windows.IO_STATUS_BLOCK = undefined;
+                    _ = ntdll.NtCancelIoFileEx(sock, &iosb, &cancel_iosb);
+                    _ = ntdll.NtWaitForSingleObject(event, .FALSE, null);
+                    logger.err("[zzig.http] AFD TransmitFile：等待完成失败：{s}（已发 {d}/{d} 字节）", .{ @tagName(wait), off, len });
+                    return error.SendFailed;
+                },
+            },
+            else => |s| {
+                logger.err("[zzig.http] AFD TransmitFile：ioctl 提交失败：{s}（已发 {d}/{d} 字节）", .{ @tagName(s), off, len });
+                return error.SendFailed;
+            },
+        }
+        switch (iosb.u.Status) {
+            .SUCCESS => {},
+            .CONNECTION_RESET, .CONNECTION_ABORTED, .REMOTE_DISCONNECT, .LOCAL_DISCONNECT => return error.PeerClosed,
+            else => |s| {
+                logger.err("[zzig.http] AFD TransmitFile：发送失败：{s}（已发 {d}/{d} 字节）", .{ @tagName(s), off, len });
+                return error.SendFailed;
+            },
+        }
+        const sent: u64 = @intCast(iosb.Information);
+        // 0 = 文件被截断：content-length 已声明，交给连接层关闭
+        if (sent == 0) return;
+        off += sent;
     }
 }
 
@@ -1115,22 +1161,16 @@ pub const Server = struct {
                 return keep;
             }
 
-            // 优先零拷贝（Linux sendfile 走内核 file→socket，不经过用户态内存）；
-            // `Unimplemented`（如 Windows）回退到 32 KB 缓冲的读-写循环。
-            //
-            // **这个缓冲必须堆分配**：写成 `var read_buf: [32 * 1024]u8` 会让 Zig 在函数入口
-            // 就为整个 `handleOne` 预留 32 KiB 栈 —— 即使走的是非文件分支，每个连接协程也要吃满，
-            // 实测把每连接内存顶到 53 KB（与 128 KiB / 32 KiB 栈上限无关）。
-
-            // 内核零拷贝直出：文件 → socket 由内核搬运，用户态只负责判类型/鉴权/设头。
+            // 内核零拷贝直出（文件 → socket 由内核搬运，不经过本进程内存）：
+            // - Linux / BSD：`sendfile(2)`；
+            // - Windows：AFD 的 `IOCTL_AFD_TRANSMIT_FILE`（见 `sendFileWindows`）。
             // 头必须先冲出去：此后正文直接交给内核，不再经过 `sw` 的缓冲。
             //
-            // **没有用户态回退**（用户口径 2026-11-30「不能回退吧」）：失败只会是
-            // 对端断开（静默关连接）或真正的发送错误（error 日志 + 关连接）。
-            // 以前那条 32 KB read+write 回退不仅把文件在用户态搬两遍，还出过
-            // 「每隔 32 KB 重复 / 其余块丢失」的事故（2026-11-30，1.4 MB JS）。
+            // **没有用户态回退**：失败只会是对端断开（静默关连接）或真正的发送错误
+            // （error 日志 + 关连接）。以前那条 32 KB read+write 回退不仅把文件在用户态搬两遍，
+            // 还出过「每隔 32 KB 重复 / 其余块丢失」的事故（2026-11-30，1.4 MB JS）。
             try sw.interface.flush();
-            sendFileKernel(sw, file_body.file, file_body.length) catch |e| switch (e) {
+            sendFile(sw, file_body.file, file_body.length) catch |e| switch (e) {
                 // 对端提前断开：不是故障，静默收尾即可
                 error.PeerClosed => return false,
                 error.SendFailed => return false,
