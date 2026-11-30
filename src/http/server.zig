@@ -110,25 +110,90 @@ pub fn installIgnoreSigpipe() void {
     std.posix.sigaction(std.posix.SIG.PIPE, &act, null);
 }
 
-const SendFileKernelResult = enum { done, unavailable };
+const SendFileError = error{
+    /// 对端已断开（不是故障：连接层直接关闭，不写 error 日志）
+    PeerClosed,
+    /// 真正的发送失败（写一条 error 日志，带错误码与已发字节数）
+    SendFailed,
+};
 
-/// 内核零拷贝：文件 → socket，全程不经过用户态内存（Linux `sendfile(2)`）。
-///
-/// 为什么自己写：std 0.17 的 `Io` 后端里 `netWriteFile` 一律返回 `Unimplemented`
-/// （`Io/Threaded.zig`、`Io/Uring.zig` 都是 TODO），所以 `Writer.sendFile` 走不通；
-/// 而静态资源本就不该「读进应用内存再写回 socket」——应用只负责判类型/鉴权/设头。
-///
-/// 返回 `.unavailable` 仅当**一个字节都没发**（非 Linux、或首次调用即被拒），
-/// 调用方据此回退到用户态中继，绝不出现「发了一半再换路径」的错位。
-fn sendFileKernel(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileKernelResult {
-    if (comptime builtin.os.tag != .linux) return .unavailable;
+/// 静态资源直出方式（启动时打一行：一眼确认走了哪种内核零拷贝，不必逐条翻日志）。
+pub const sendfileBackend: []const u8 = switch (builtin.os.tag) {
+    .linux => "sendfile(2)",
+    .windows => "TransmitFile",
+    .macos, .ios, .tvos, .watchos, .freebsd, .netbsd, .openbsd, .dragonfly => "sendfile(BSD)",
+    else => "内嵌资源（该平台无文件直出）",
+};
 
+/// Windows：`mswsock.dll` 的 `TransmitFile`（= Windows 上的 sendfile，.NET Kestrel
+/// 的 `Socket.SendFileAsync` 底层就是它）。
+///
+/// 为什么不用 `WSAIoctl(SIO_GET_EXTENSION_FUNCTION_POINTER, WSAID_TRANSMITFILE)` 取指针：
+/// 那是为了兼容第三方 LSP 才需要的写法；只跑系统自带 TCP 提供者时直接链接 `mswsock` 更简单。
+/// `bytes_per_send = 0` 表示用提供者默认；`overlapped = null` 表示**同步**发送
+/// （本站是 thread-per-connection，阻塞语义正合适）。
+extern "mswsock" fn TransmitFile(
+    h_socket: usize, // SOCKET
+    h_file: std.os.windows.HANDLE,
+    bytes_to_write: std.os.windows.DWORD,
+    bytes_per_send: std.os.windows.DWORD,
+    // Zig 0.17 的 `std.os.windows` 没有 `OVERLAPPED` 结构体；只传 `null`（同步发送），
+    // 声明成 `?*anyopaque` 就够，不必为它手写一份 Win32 结构布局。
+    overlapped: ?*anyopaque,
+    transmit_buffers: ?*const anyopaque,
+    flags: std.os.windows.DWORD,
+) callconv(.winapi) std.os.windows.BOOL;
+
+extern "ws2_32" fn WSAGetLastError() callconv(.winapi) c_int;
+extern "ws2_32" fn ioctlsocket(s: usize, cmd: c_int, argp: *u32) callconv(.winapi) c_int;
+
+/// BSD 系（macOS / FreeBSD…）的 `sendfile(2)`：**签名与 Linux 完全不同**
+/// （`len` 是 in/out 指针；返回 0 成功、-1 失败；`EAGAIN` 表示「已经发了一部分」）。
+extern "c" fn sendfile(
+    fd: c_int,
+    s: c_int,
+    offset: i64,
+    len: *i64,
+    hdtr: ?*anyopaque,
+    flags: c_int,
+) c_int;
+
+/// 内核零拷贝：文件 → socket，全程不经过用户态内存。
+///
+/// - **Linux**：`sendfile(2)`
+/// - **Windows**：`TransmitFile`
+/// - **macOS / BSD**：`sendfile(2)`（BSD 签名）
+///
+/// ★ **没有「回退用户态中继」这条路径**（用户口径 2026-11-30：「不能回退吧」）。
+/// 以前失败就退化成 32 KB `read` + `write` 循环：等于每个静态请求都把文件在用户态搬两遍，
+/// 而且那条路径还出过「每隔 32 KB 重复 / 其余块丢失」的事故。现在失败只有两种结局：
+/// 对端断开 → `PeerClosed`（静默关连接）；其余 → `SendFailed`（error 日志 + 关连接）。
+///
+/// 平台未适配时**编译期报错**，而不是悄悄退化成慢路径 —— 让问题在构建时暴露。
+fn sendFileKernel(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
+    if (len == 0) return;
+    switch (comptime builtin.os.tag) {
+        .linux => return sendFileLinux(sw, file, len),
+        .windows => return sendFileWindows(sw, file, len),
+        .macos, .ios, .tvos, .watchos, .freebsd, .netbsd, .openbsd, .dragonfly => return sendFileBsd(sw, file, len),
+        else => @compileError(
+            "静态资源直出未适配该平台。三条正路，按目标选一条：" ++
+                "① 嵌入式 Linux（ARM / MIPS / RISC-V musl 等）直接用 `.linux` 分支的 sendfile(2)，无需改动；" ++
+                "② 无文件系统的 RTOS（FreeRTOS / Zephyr / RT-Thread 等）应把静态资源用 `StaticFiles.embed` 内嵌进固件" ++
+                "（@embedFile → 内存 → socket 直写，本来就不经过文件，天然零拷贝）；" ++
+                "③ 确实要新增平台时在 sendFileKernel 里加一个分支（写清该系统调用与失败语义）。" ++
+                "★ 绝不允许退回「用户态读文件再写 socket」——那是 2026-11-30 那次 1.4 MB JS 损坏事故的根源。",
+        ),
+    }
+}
+
+fn sendFileLinux(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
     const sock = sw.stream.socket.handle;
     var off: i64 = 0;
-    var remaining: u64 = len;
-    while (remaining > 0) {
-        // 单次上限 1 GiB：`sendfile` 的 count 在同一时刻只受内核 pipe/页限制，
-        // 这里给一个稳妥上界，超过就分段继续。
+    while (true) {
+        const remaining = len - @as(u64, @intCast(off));
+        if (remaining == 0) return;
+        // 单次上限 1 GiB：`sendfile` 的 count 只受内核 pipe/页限制，给个稳妥上界分段继续。
         const chunk: usize = @intCast(@min(remaining, @as(u64, 1) << 30));
         const rc = std.os.linux.sendfile(sock, file.handle, &off, chunk);
         // 0.17 的 linux 系统调用返回「原样 usize」（成功是字节数，失败是负 errno）
@@ -143,18 +208,111 @@ fn sendFileKernel(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) Se
                     _ = std.posix.poll(&fds, 30_000) catch {};
                     continue;
                 },
-                // 对端断开：该发的已经发了，交给连接层关闭（后续写入会失败）
-                .PIPE, .CONNRESET => return .done,
-                // 一个字节都没发就失败 → 让调用方回退；否则只能就此收尾
-                else => return if (off == 0) .unavailable else .done,
+                .PIPE, .CONNRESET => return error.PeerClosed,
+                else => {
+                    logger.err(
+                        "[zzig.http] sendfile(2) 失败：{s}（已发 {d}/{d} 字节）",
+                        .{ @tagName(e), off, len },
+                    );
+                    return error.SendFailed;
+                },
             }
         }
         const n: usize = @intCast(signed);
-        if (n == 0) return .done;
+        // 0 = 文件被截断：content-length 已声明，交给连接层关闭
+        if (n == 0) return;
         off += @intCast(n);
-        remaining -= n;
     }
-    return .done;
+}
+
+fn sendFileWindows(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
+    const windows = std.os.windows;
+    // 单次调用只能表达 DWORD 字节数；4 GiB 以上的静态文件不存在，超了直接报错（不回退）。
+    if (len > std.math.maxInt(windows.DWORD)) {
+        logger.err("[zzig.http] TransmitFile 单次上限 4 GiB，实际 {d} 字节：拒绝发送", .{len});
+        return error.SendFailed;
+    }
+
+    // Zig 的 `std.posix.fd_t` 在 Windows 上是 `HANDLE`（指针），POSIX 上是整数 —— 两种都兜住。
+    const raw_handle = sw.stream.socket.handle;
+    const sock: usize = switch (@typeInfo(@TypeOf(raw_handle))) {
+        .int => @intCast(raw_handle),
+        .pointer => @intFromPtr(raw_handle),
+        else => @compileError("socket handle 类型未知（既不是整数也不是指针）"),
+    };
+
+    // `TransmitFile` 同步模式要求 socket 是**阻塞**的。Zig 建的 socket 若不是，第一次会拿到
+    // `WSAEWOULDBLOCK`（此时**一个字节都还没发**）；把它切回阻塞再重试是安全的 ——
+    // 这是一次性的模式修正，不是「改走用户态」。
+    const WSAEWOULDBLOCK: c_int = 10035;
+    // `FIONBIO` = `_IOW('f', 126, u_long)` = 0x8004667E（按 signed long 传入）
+    const FIONBIO: c_int = @bitCast(@as(u32, 0x8004_667E));
+    var switched_blocking = false;
+
+    while (true) {
+        if (TransmitFile(sock, file.handle, @intCast(len), 0, null, null, 0) != .FALSE) return;
+        const err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK and !switched_blocking) {
+            switched_blocking = true;
+            var mode: u32 = 0; // 0 = 阻塞
+            if (ioctlsocket(sock, FIONBIO, &mode) != 0) {
+                logger.err(
+                    "[zzig.http] TransmitFile 失败，且无法把 socket 切回阻塞（ioctlsocket WSA error {d}）：{d} 字节未发送",
+                    .{ WSAGetLastError(), len },
+                );
+                return error.SendFailed;
+            }
+            continue;
+        }
+        logger.err(
+            "[zzig.http] TransmitFile 失败（WSA error {d}）：{d} 字节未发送；静态资源不做用户态回退",
+            .{ err, len },
+        );
+        return error.SendFailed;
+    }
+}
+
+fn sendFileBsd(sw: *std.Io.net.Stream.Writer, file: std.Io.File, len: u64) SendFileError!void {
+    const file_fd: c_int = @intCast(file.handle);
+    const sock_fd: c_int = @intCast(sw.stream.socket.handle);
+    var off: i64 = 0;
+    while (true) {
+        const remaining = len - @as(u64, @intCast(off));
+        if (remaining == 0) return;
+        var want: i64 = @intCast(@min(remaining, @as(u64, 1) << 30));
+        // BSD sendfile：`len`（这里是 `want`）是 in/out —— 成功返回 0 时它会被改写成实发字节数；
+        // `EAGAIN` 表示「发了一部分，socket 满了」，此时 `want` 同样是**已发字节数**。
+        const rc = sendfile(file_fd, sock_fd, off, &want, null, 0);
+        if (rc == 0) {
+            if (want == 0) return; // 文件被截断：content-length 已声明，交给连接层关闭
+            off += want;
+            continue;
+        }
+        switch (std.posix.errno(@as(isize, rc))) {
+            .AGAIN => {
+                if (want > 0) off += want;
+                // socket 写满：等可写再继续（有上限，绝不忙等）
+                var fds = [1]std.posix.pollfd{.{ .fd = sock_fd, .events = std.posix.POLL.OUT, .revents = 0 }};
+                if (std.posix.poll(&fds, 30_000)) |_| {} else |e| {
+                    logger.err("[zzig.http] sendfile(BSD) 等待可写失败：{s}（已发 {d}/{d} 字节）", .{ @errorName(e), off, len });
+                    return error.SendFailed;
+                }
+                continue;
+            },
+            .INTR => {
+                if (want > 0) off += want;
+                continue;
+            },
+            .PIPE, .CONNRESET => return error.PeerClosed,
+            else => |e| {
+                logger.err(
+                    "[zzig.http] sendfile(BSD) 失败：{s}（已发 {d}/{d} 字节）",
+                    .{ @tagName(e), off, len },
+                );
+                return error.SendFailed;
+            },
+        }
+    }
 }
 
 // ————— 轻量退出日志（不等待在途请求）—————
@@ -463,6 +621,10 @@ pub const Server = struct {
         // 静态资源走内核 `sendfile(2)` 直出：对端提前断开时内核会发 SIGPIPE，
         // 默认动作是**杀掉进程** —— 服务端必须先忽略它（写失败由返回值体现）。
         installIgnoreSigpipe();
+
+        // 一行说清「静态资源怎么发的」：用户口径（2026-11-30）——
+        // 「谁还一个日志一个日志的去分析看有没有走零拷贝」，所以启动时打一次，随时可核对。
+        logger.info("[zzig.http] 静态资源直出：{s}（内核零拷贝，无用户态中继）", .{sendfileBackend});
 
         const address = try std.Io.net.IpAddress.parse(host, port);
         var listener = try address.listen(self.io, .{ .reuse_address = true });
@@ -960,41 +1122,19 @@ pub const Server = struct {
             // 就为整个 `handleOne` 预留 32 KiB 栈 —— 即使走的是非文件分支，每个连接协程也要吃满，
             // 实测把每连接内存顶到 53 KB（与 128 KiB / 32 KiB 栈上限无关）。
 
-            // ---- 1) 内核零拷贝直出（静态资源的默认路径）----
-            //
-            // 静态资源本来就不该「读进应用内存再写回 socket」：内核能在 file→socket 之间
-            // 直接搬运（Linux `sendfile(2)`），用户态只负责判类型/鉴权/设头。
+            // 内核零拷贝直出：文件 → socket 由内核搬运，用户态只负责判类型/鉴权/设头。
             // 头必须先冲出去：此后正文直接交给内核，不再经过 `sw` 的缓冲。
-            try sw.interface.flush();
-            if (sendFileKernel(sw, file_body.file, file_body.length) == .done) return keep;
-
-            // ---- 2) 回退：用户态中继（非 Linux，或内核路径在零字节时就不可用）----
             //
-            // 这里**不再用 `file.reader(io, read_buf)`**：把同一块 32 KB 既当 reader 的
-            // 内部缓冲又当读取目标，std 会走 `@memcpy(dest, r.buffered())` —— 源与目标别名，
-            // ReleaseSafe 直接 panic（`@memcpy arguments alias`），ReleaseFast 是 UB：
-            // 2026-11-30 线上表现为「1.4 MB 的 JS 每隔一个 32 KB 块重复、其余块丢失」，
-            // 浏览器报 `Uncaught SyntaxError: Unexpected token '}'`（磁盘文件本身完好）。
-            // 直接用 `file.readStreaming` 读进 read_buf：零别名、零额外拷贝。
-            const read_buf = try self.gpa.alloc(u8, 32 * 1024);
-            defer self.gpa.free(read_buf);
-            var remaining = file_body.length;
-            while (remaining > 0) {
-                const want: usize = @intCast(@min(remaining, read_buf.len));
-                const n = fsio.readChunk(self.io, file_body.file, read_buf[0..want]) catch |e| return e;
-                if (n == 0) break;
-                try sw.interface.writeAll(read_buf[0..n]);
-                remaining -= n;
-            }
-
-            if (remaining > 0) {
-                // 文件被截断：content-length 已声明，直接返回让连接关闭，并留下可定位的日志。
-                std.debug.print(
-                    "[zzig.http] 发送文件时被截断：已声明 {d} 字节，还差 {d} 字节\n",
-                    .{ file_body.length, remaining },
-                );
-                return false;
-            }
+            // **没有用户态回退**（用户口径 2026-11-30「不能回退吧」）：失败只会是
+            // 对端断开（静默关连接）或真正的发送错误（error 日志 + 关连接）。
+            // 以前那条 32 KB read+write 回退不仅把文件在用户态搬两遍，还出过
+            // 「每隔 32 KB 重复 / 其余块丢失」的事故（2026-11-30，1.4 MB JS）。
+            try sw.interface.flush();
+            sendFileKernel(sw, file_body.file, file_body.length) catch |e| switch (e) {
+                // 对端提前断开：不是故障，静默收尾即可
+                error.PeerClosed => return false,
+                error.SendFailed => return false,
+            };
             return keep;
         }
 
