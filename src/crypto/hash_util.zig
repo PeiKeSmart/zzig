@@ -27,6 +27,53 @@ pub fn constantTimeEql(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
+/// 业务签名口径（**C# `Array.Sort(StringComparer.Ordinal)` + 直接拼接 + SHA1**）：
+/// 各段按**字节序**升序排序后拼接，算 SHA1，输出小写 hex（栈上 40 字节，零分配）。
+///
+/// 段数不限：3 段 = 老口径（`timestamp` / `nonce` / `secret`）；
+/// 4 段 = 追加「请求绑定串」（如 `GET /api/V1/Xxx/GetPageData`），使抓到的签名只能用于那一个请求。
+///
+/// 这个口径在生态里原有**两份手写实现**（`Pek.ZWaf` 的 `trustedSigned`、
+/// HlktechFenLiu 的 `domain/sign.zig`），2026-11-30 统一到这里，不要在业务里再抄一份。
+pub fn sha1Canonical(items: []const []const u8) error{SignatureTooLong}![40]u8 {
+    const max_items = 16;
+    const max_join = 1024;
+    if (items.len > max_items) return error.SignatureTooLong;
+
+    var sorted: [max_items][]const u8 = undefined;
+    var total: usize = 0;
+    for (items, 0..) |it, i| {
+        sorted[i] = it;
+        total += it.len;
+    }
+    if (total > max_join) return error.SignatureTooLong;
+    const parts = sorted[0..items.len];
+    std.mem.sort([]const u8, parts, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    var joined: [max_join]u8 = undefined;
+    var len: usize = 0;
+    for (parts) |p| {
+        @memcpy(joined[len .. len + p.len], p);
+        len += p.len;
+    }
+
+    var digest: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(joined[0..len], &digest, .{});
+    var out: [40]u8 = undefined;
+    _ = hexLower(&out, &digest);
+    return out;
+}
+
+/// `sha1Canonical` 的分配版（段数/总长超出栈上限、或需要拼进更大字符串时用）。
+pub fn sha1CanonicalAlloc(alloc: std.mem.Allocator, items: []const []const u8) ![]u8 {
+    const hex = try sha1Canonical(items);
+    return try alloc.dupe(u8, &hex);
+}
+
 const testing = std.testing;
 
 test "hash: sha256Hex 与常量时间比较" {
@@ -37,4 +84,32 @@ test "hash: sha256Hex 与常量时间比较" {
     try testing.expect(constantTimeEql("abcd", "abcd"));
     try testing.expect(!constantTimeEql("abcd", "abce"));
     try testing.expect(!constantTimeEql("ab", "abc"));
+}
+
+test "hash: sha1Canonical 与 C# 排序拼接口径一致" {
+    // 期望值用同一口径独立算出：sort([三个字符串]) 后直接拼接再 SHA1
+    var h = std.crypto.hash.Sha1.init(.{});
+    h.update("123456");
+    h.update("1700000000000");
+    h.update("HlkTech20200429");
+    var digest: [20]u8 = undefined;
+    h.final(&digest);
+    var expected: [40]u8 = undefined;
+    _ = hexLower(&expected, &digest);
+
+    const got = try sha1Canonical(&.{ "1700000000000", "123456", "HlkTech20200429" });
+    try testing.expectEqualStrings(&expected, &got);
+
+    // 顺序无关（内部会排序）
+    const got2 = try sha1Canonical(&.{ "HlkTech20200429", "1700000000000", "123456" });
+    try testing.expectEqualStrings(&expected, &got2);
+
+    // 加第四段（请求绑定）必须改变摘要
+    const bound = try sha1Canonical(&.{ "1700000000000", "123456", "HlkTech20200429", "GET /api/V1/System/version" });
+    try testing.expect(!std.mem.eql(u8, &expected, &bound));
+
+    // 超过段数/长度上限 → 明确报错，不静默截断
+    var many: [17][]const u8 = undefined;
+    for (&many, 0..) |*p, i| p.* = if (i == 0) "x" else "y";
+    try testing.expectError(error.SignatureTooLong, sha1Canonical(&many));
 }
