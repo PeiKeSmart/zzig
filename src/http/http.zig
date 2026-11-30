@@ -13,6 +13,10 @@ pub const RequestOptions = struct {
     headers: std.http.Client.Request.Headers = .{},
     extra_headers: []const std.http.Header = &.{},
     user_agent: ?[]const u8 = null,
+    /// 重定向策略：`null` = 库/标准库默认（会自动跟随）；
+    /// 调本机守护进程/控制面时建议传 `.unhandled` —— 对方若 301 到 https，
+    /// 自动跟随会跳进 TLS，错误会被折叠成 `TlsInitializationFailed`，看上去像「连不上」。
+    redirect_behavior: ?std.http.Client.Request.RedirectBehavior = null,
 };
 
 pub const Response = struct {
@@ -126,6 +130,7 @@ pub fn fetchBytes(allocator: std.mem.Allocator, client: *std.http.Client, option
         .payload = options.payload,
         .headers = headers,
         .extra_headers = options.extra_headers,
+        .redirect_behavior = options.redirect_behavior,
         .response_writer = &allocating_writer.writer,
     });
 
