@@ -31,6 +31,7 @@
 const std = @import("std");
 const compat = @import("../compat.zig");
 const socket_timeout = @import("../net/socket_timeout.zig");
+const tcp = @import("tcp.zig");
 const Value = @import("value.zig").Value;
 const Row = @import("row.zig").Row;
 const Decimal = @import("../number/decimal.zig").Decimal;
@@ -495,12 +496,9 @@ pub const Conn = struct {
             };
             transport = .{ .pipe = pipe };
         } else {
-            const address = std.Io.net.IpAddress.resolve(io, opts.host, opts.port) catch |e| {
-                std.debug.print("[zzig.tds] 解析主机失败：host={s} port={d} 原因={s}\n", .{ opts.host, opts.port, @errorName(e) });
-                return e;
-            };
-            const stream = std.Io.net.IpAddress.connect(&address, io, .{ .mode = .stream, .protocol = .tcp }) catch |e| {
-                std.debug.print("[zzig.tds] 连接失败：{s}:{d} 原因={s}\n", .{ opts.host, opts.port, @errorName(e) });
+            // ★ 域名必须能连：`IpAddress.resolve` 只认 IP 字面量（域名会 ParseFailed）
+            const stream = tcp.connect(io, opts.host, opts.port) catch |e| {
+                std.debug.print("[zzig.tds] 解析/连接主机失败：host={s} port={d} 原因={s}\n", .{ opts.host, opts.port, @errorName(e) });
                 return e;
             };
             // 关 Nagle：小包请求-响应协议，Nagle + 延迟 ACK 会产生 40 ms 级延迟

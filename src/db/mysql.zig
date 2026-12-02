@@ -48,6 +48,7 @@ const DateTime = @import("../time/datetime.zig").DateTime;
 /// MySQL 8 默认配了 `ssl_ca`，握手必发该消息，std 不处理会直接连不上（见 `tls_client.zig` 头部）。
 const tls_client = @import("tls_client.zig");
 const socket_timeout = @import("../net/socket_timeout.zig");
+const tcp = @import("tcp.zig");
 
 pub const default_port: u16 = 3306;
 
@@ -391,12 +392,10 @@ pub const Conn = struct {
 
     fn openOnce(gpa: std.mem.Allocator, opts: Options, use_tls: bool) !Conn {
         const io = compat.currentIo();
-        const address = std.Io.net.IpAddress.resolve(io, opts.host, opts.port) catch |e| {
-            std.debug.print("[zzig.mysql] 解析主机失败：host={s} port={d} 原因={s}\n", .{ opts.host, opts.port, @errorName(e) });
-            return e;
-        };
-        const stream = std.Io.net.IpAddress.connect(&address, io, .{ .mode = .stream, .protocol = .tcp }) catch |e| {
-            std.debug.print("[zzig.mysql] 连接失败：{s}:{d} 原因={s}\n", .{ opts.host, opts.port, @errorName(e) });
+        // ★ 域名必须能连：`IpAddress.resolve` 只认 IP 字面量（域名会 ParseFailed），
+        //   统一走 `tcp.connect`（内部先试字面量，再按域名做 DNS）。
+        const stream = tcp.connect(io, opts.host, opts.port) catch |e| {
+            std.debug.print("[zzig.mysql] 解析/连接主机失败：host={s} port={d} 原因={s}\n", .{ opts.host, opts.port, @errorName(e) });
             return e;
         };
         // 关 Nagle：数据库协议是「小包请求-响应」，Nagle 与对端延迟 ACK 叠会产生 **40 ms 级**延迟
