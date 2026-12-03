@@ -288,6 +288,21 @@ pub const Client = struct {
         return out.items;
     }
 
+    /// 只取某个本地路径的 HTTP 状态码（不跟随重定向）。用于**诊断** 301：
+    /// `/ipdb` 是星尘内置放行项——若它也 301，说明配置没被加载（未重启/旧版）；
+    /// 若它可明文访问而 `/RestartService` 仍 301，说明星尘**只认内置 /ipdb**（旧版不读配置）。
+    pub fn statusOf(self: *Client, path: []const u8) ?u16 {
+        const a = self.a;
+        const url = std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ self.port, path }) catch return null;
+        const resp = http.fetchBytesWithTimeout(a, &self.http_client, .{
+            .url = url,
+            .method = .GET,
+            .user_agent = "zzig-staragent/1.0",
+            .redirect_behavior = .unhandled,
+        }, 5_000, 64) catch return null;
+        return @backingInt(resp.status);
+    }
+
     /// 请求星尘重启指定子服务。失败按层次分类返回（见 `Outcome`）。
     pub fn restart(self: *Client, service_name: []const u8) Outcome {
         const a = self.a;
