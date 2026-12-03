@@ -47,6 +47,37 @@ pub const Outcome = union(enum) {
 
 // ───────────────────────────── 配置定位与解析 ─────────────────────────────
 
+// ── 子服务**自己的**配置里应有的两项（每个接入星尘的项目都要有，键名统一在这里） ──
+//
+// 为什么要放在公共库：所有子服务都要「知道星尘端口」和「自己注册的服务名」。
+// 各项目自己写键名/默认值 → 口径必然漂移（有人写 AgentPort、有人写 StarAgentPort，
+// 默认端口有人写 5500 有人写 5501）。统一从 zzig 取，模板只需贴一次 [`config_snippet`]。
+
+/// 子服务配置里的键名：星尘本地控制端口
+pub const config_key_port = "StarAgentPort";
+/// 子服务配置里的键名：本服务在星尘里注册的名字（留空 = 用程序名）
+pub const config_key_service = "StarAgentService";
+/// 星尘默认控制端口（Rust 版 5501；C# 版为 5500）。配置值等于它即视为「没手改过」。
+pub const default_port: u16 = 5501;
+
+/// 可直接贴进项目 TOML 的标准片段（含注释），保证各项目字段名与默认值一致。
+pub const config_snippet =
+    \\# 星尘（Pek.RAgent）本地控制端口 —— 后台「重启服务」靠它调 GET /RestartService
+    \\# 安装脚本会根据星尘 Config/StarAgent.config 的 <LocalPort> 自动写入；也可以手工改
+    \\# 手工改成非 5501 后，程序不再自动更正（只在日志提示与星尘实际端口不一致）；热加载生效
+    \\StarAgentPort = 5501
+    \\
+    \\# 本服务在星尘里注册的子服务名；留空 = 用程序名
+    \\# 名字不对时重启接口会列出星尘当前托管的所有服务名；热加载生效
+    \\StarAgentService = ""
+    \\
+;
+
+/// 配置里的端口是否仍是默认值（= 用户没手改）→ 决定运行期探测到真实端口时要不要回写。
+pub fn isDefaultPort(port: u16) bool {
+    return port == default_port;
+}
+
 /// 星尘开了 TLS、但还没放行回环明文 —— 此时调 `/RestartService` 只会拿到 301。
 pub fn needLoopbackPlain(cfg: ServerConfig) bool {
     return cfg.tls and !cfg.loopback_plain;
@@ -362,6 +393,22 @@ test "needLoopbackPlain：只有 Tls=true 且未放行才需要" {
     try std.testing.expect(needLoopbackPlain(.{ .tls = true, .loopback_plain = false }));
     try std.testing.expect(!needLoopbackPlain(.{ .tls = true, .loopback_plain = true }));
     try std.testing.expect(!needLoopbackPlain(.{ .tls = false, .loopback_plain = false }));
+}
+
+test "config_snippet：含两个标准键且默认端口一致" {
+    try std.testing.expect(std.mem.indexOf(u8, config_snippet, config_key_port) != null);
+    try std.testing.expect(std.mem.indexOf(u8, config_snippet, config_key_service) != null);
+    try std.testing.expect(std.mem.indexOf(u8, config_snippet, "StarAgentPort = 5501") != null);
+    // 片段里的默认值与 default_port 必须同步（改一个忘另一个会让「未手改」判定失效）
+    var buf: [48]u8 = undefined;
+    const expect_line = std.fmt.bufPrint(&buf, "{s} = {d}", .{ config_key_port, default_port }) catch unreachable;
+    try std.testing.expect(std.mem.indexOf(u8, config_snippet, expect_line) != null);
+}
+
+test "isDefaultPort：默认 5501 才算未手改" {
+    try std.testing.expect(isDefaultPort(5501));
+    try std.testing.expect(!isDefaultPort(5502));
+    try std.testing.expect(!isDefaultPort(0));
 }
 
 test "addLoopbackPlainText：已有值则合并（不插重复标签）" {
