@@ -16,6 +16,7 @@
 const std = @import("std");
 const http = @import("http/http.zig");
 const fsio = @import("file/fsio.zig");
+const compat = @import("compat.zig");
 
 /// 星尘配置里与本地控制接口相关的部分。
 pub const ServerConfig = struct {
@@ -384,6 +385,8 @@ pub const RpcOutcome = union(enum) {
     rejected: RpcReply,
     /// 超时未收到响应
     timeout,
+    /// 报文**已发出**，但本环境不支持并发、无法等待确认（不假装成功，由调用方决定怎么说）
+    unconfirmed,
     /// 发送/接收失败（无 UDP 服务、权限、地址错误等）
     failed: []const u8,
     /// 收到报文但解析不了（版本不匹配/非星尘端口）
@@ -514,9 +517,32 @@ pub fn parseRpcReply(a: std.mem.Allocator, bytes: []const u8) ?RpcReply {
     return reply;
 }
 
+const RecvState = struct {
+    msg: ?std.Io.net.IncomingMessage = null,
+    err: ?anyerror = null,
+    done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+};
+
+fn recvWorker(sock: *const std.Io.net.Socket, io: std.Io, buf: []u8, st: *RecvState) void {
+    defer st.done.store(true, .release);
+    const msg = sock.receive(io, buf) catch |err| {
+        st.err = err;
+        return;
+    };
+    st.msg = msg;
+}
+
 /// 走 UDP 调星尘本地 RPC（**不受 HTTPS/301 影响**）。`timeout_ms` 为整体等待上限。
+///
+/// ⚠️ 为什么不用 `sendTimeout` / `receiveTimeout`：
+/// 这两个 API 内部走 `io.operateTimeout`，**要求 io 具备并发能力**；而本生态默认 io 是
+/// `std.Io.Threaded.global_single_threaded`（`compat.zig:8`），实测直接返回
+/// `error.ConcurrencyUnavailable`（2026-12-03 线上：「重启：UDP RPC 失败（端口 5501，ConcurrencyUnavailable）」）。
+/// 自建 `Threaded` io 也一样报错，所以这里改成：
+///   ① `sock.send`（UDP 发送瞬时返回，不依赖并发）；
+///   ② 收包放到 `io.concurrent` 里，主线程轮询完成标志 + 自己算超时；
+///   ③ 环境连并发都不支持 → 返回 `.unconfirmed`（**只保证已发出**，由调用方如实告知用户）。
 pub fn rpcInvoke(
-    io: std.Io,
     a: std.mem.Allocator,
     port: u16,
     action: []const u8,
@@ -525,31 +551,58 @@ pub fn rpcInvoke(
 ) RpcOutcome {
     const req = buildRpcRequest(a, action, args_json) catch return .{ .failed = "报文分配失败" };
 
-    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
-    const sock = addr.bind(io, .{ .mode = .dgram }) catch |err| return .{ .failed = @errorName(err) };
+    var threaded = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const target: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    // ★ 本地必须绑**任意端口（0）**，绝不能绑 `port`：
+    //   星尘自己就在 `port` 的 UDP 上监听，本地再绑同一端口会直接 `AddressInUse`。
+    //   2026-12-03 线上实测踩到：日志「重启：UDP RPC 失败（端口 5501，AddressInUse），改用 HTTP 流程」。
+    const local: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(localBindPort(port)) };
+    const sock = local.bind(io, .{ .mode = .dgram }) catch |err| return .{ .failed = @errorName(err) };
     defer sock.close(io);
 
-    const timeout: std.Io.Timeout = .{ .duration = .{
-        .raw = .{ .nanoseconds = timeout_ms * std.time.ns_per_ms },
-        .clock = .awake,
-    } };
-
-    sock.sendTimeout(io, &addr, req, timeout) catch |err| return .{ .failed = @errorName(err) };
+    sock.send(io, &target, req) catch |err| return .{ .failed = @errorName(err) };
 
     const buf = a.alloc(u8, 64 * 1024) catch return .{ .failed = "响应缓冲分配失败" };
-    const msg = sock.receiveTimeout(io, buf, timeout) catch |err| switch (err) {
-        error.Timeout => return .timeout,
-        else => return .{ .failed = @errorName(err) },
+    var state = RecvState{};
+    // `io.concurrent` 的错误集合只有 `ConcurrencyUnavailable`（+ 个别实现可能 OOM）
+    var future = io.concurrent(recvWorker, .{ &sock, io, buf, &state }) catch |err| {
+        if (err == error.ConcurrencyUnavailable) return .unconfirmed;
+        return .{ .failed = @errorName(err) };
     };
+
+    const deadline = compat.nanoTimestamp() + @as(i128, @intCast(timeout_ms)) * std.time.ns_per_ms;
+    while (!state.done.load(.acquire)) {
+        if (compat.nanoTimestamp() >= deadline) {
+            future.cancel(io);
+            return .timeout;
+        }
+        compat.sleep(20 * std.time.ns_per_ms);
+    }
+    future.await(io);
+
+    if (state.err) |err| return .{ .failed = @errorName(err) };
+    const msg = state.msg orelse return .{ .failed = "无响应数据" };
     const reply = parseRpcReply(a, msg.data) orelse return .{ .bad_reply = "响应无法解析" };
     return if (reply.success) .{ .ok = reply } else .{ .rejected = reply };
 }
 
+/// UDP 客户端**本地**绑定端口：恒为 0（系统分配任意空闲端口）。
+///
+/// 抽成函数是为了让单测能守住这条口径——把这里改成 `remote_port` 就是 2026-12-03 那次事故
+/// （星尘占着该端口，`bind` 直接 `AddressInUse`，UDP 通道永远走不通）。
+pub fn localBindPort(remote_port: u16) u16 {
+    _ = remote_port;
+    return 0;
+}
+
 /// 走 UDP 让星尘重启指定子服务。
-pub fn restartViaRpc(io: std.Io, a: std.mem.Allocator, port: u16, service: []const u8) RpcOutcome {
+pub fn restartViaRpc(a: std.mem.Allocator, port: u16, service: []const u8) RpcOutcome {
     const args = std.fmt.allocPrint(a, "{{\"serviceName\":\"{s}\"}}", .{service}) catch
         return .{ .failed = "参数分配失败" };
-    return rpcInvoke(io, a, port, rpc_restart_action, args, 20_000);
+    return rpcInvoke(a, port, rpc_restart_action, args, 20_000);
 }
 
 // ───────────────────────────── 单测 ─────────────────────────────
@@ -731,4 +784,12 @@ test "parseRpcReply：错误模式（mode=3）带 i32 错误码" {
     }
     try std.testing.expect(!reply.success);
     try std.testing.expectEqualStrings("boom", reply.message);
+}
+
+test "localBindPort：本地端口必须是 0（不能绑星尘端口，否则 AddressInUse）" {
+    // 2026-12-03 线上事故：把本地 socket 绑到 5501（星尘自己就在该 UDP 端口监听）
+    // → bind 直接 AddressInUse → UDP 通道永远走不通 → 回落 HTTP → 页面只看到「服务器处理异常」。
+    try std.testing.expectEqual(@as(u16, 0), localBindPort(5501));
+    try std.testing.expect(localBindPort(5501) != 5501);
+    try std.testing.expectEqual(@as(u16, 0), localBindPort(0));
 }
