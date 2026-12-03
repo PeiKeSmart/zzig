@@ -357,6 +357,201 @@ pub fn matchService(wanted: []const u8, names: []const []const u8) ?[]const u8 {
     return null;
 }
 
+// ─────────────────────── 本地 UDP RPC（绕开 TLS / 301）───────────────────────
+//
+// 星尘的 `<LocalPort>` 同时是 **UDP 控制端口**（HTTP 只是 Web 面板）；UDP 不走 TLS，
+// 所以不管星尘开没开 HTTPS、放行配置是否生效，重启都能走这条通道。
+//
+// 报文与 `DH.RustBase::net::api_rpc`（C# StarAgent 字节级互通）一致：
+//   头：[flag=(mode<<6)|1][seq][u16LE len]（len==0xFFFF 时跟 u32LE 扩展）
+//   请求 payload：[7bit actionLen][action][u32LE argsLen][argsJson]
+//   响应 payload：[7bit actionLen][action]（错误模式再跟 i32LE）[u32LE dataLen][dataJson]
+
+/// 重启子服务的动作名（与 C# / Rust 星尘一致）。
+pub const rpc_restart_action = "RestartService";
+
+/// 业务结果（对应 C# `ServiceOperationResult`）。
+pub const RpcReply = struct {
+    success: bool,
+    message: []const u8 = "",
+    service_name: []const u8 = "",
+};
+
+/// UDP RPC 调用结果（按层次分类，便于调用方给准确文案）。
+pub const RpcOutcome = union(enum) {
+    ok: RpcReply,
+    /// 星尘回了但业务失败（服务不存在等）
+    rejected: RpcReply,
+    /// 超时未收到响应
+    timeout,
+    /// 发送/接收失败（无 UDP 服务、权限、地址错误等）
+    failed: []const u8,
+    /// 收到报文但解析不了（版本不匹配/非星尘端口）
+    bad_reply: []const u8,
+};
+
+fn append7bit(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, value: u32) !void {
+    var v = value;
+    while (true) {
+        var b: u8 = @intCast(v & 0x7F);
+        v >>= 7;
+        if (v != 0) b |= 0x80;
+        try list.append(a, b);
+        if (v == 0) break;
+    }
+}
+
+fn read7bit(data: []const u8, pos: *usize) ?u32 {
+    var shift: u5 = 0;
+    var acc: u32 = 0;
+    while (true) {
+        if (pos.* >= data.len) return null;
+        const b = data[pos.*];
+        pos.* += 1;
+        acc |= @as(u32, b & 0x7F) << shift;
+        if (b & 0x80 == 0) return acc;
+        if (shift > 21) return null;
+        shift += 7;
+    }
+}
+
+fn appendU32Le(list: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: u32) !void {
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, v, .little);
+    try list.appendSlice(a, &buf);
+}
+
+fn readU32Le(data: []const u8, pos: *usize) ?u32 {
+    if (pos.* + 4 > data.len) return null;
+    const v = std.mem.readInt(u32, data[pos.*..][0..4], .little);
+    pos.* += 4;
+    return v;
+}
+
+/// 构建 UDP RPC 请求报文（纯函数，可单测）。
+pub fn buildRpcRequest(a: std.mem.Allocator, action: []const u8, args_json: []const u8) ![]u8 {
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(a);
+    try append7bit(&payload, a, @intCast(action.len));
+    try payload.appendSlice(a, action);
+    try appendU32Le(&payload, a, @intCast(args_json.len));
+    try payload.appendSlice(a, args_json);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, 0x01); // mode=0（请求）| kind=1（packet）
+    try out.append(a, 1); // seq
+    if (payload.items.len >= 0xFFFF) {
+        try out.appendSlice(a, &[_]u8{ 0xFF, 0xFF });
+        try appendU32Le(&out, a, @intCast(payload.items.len));
+    } else {
+        var lb: [2]u8 = undefined;
+        std.mem.writeInt(u16, &lb, @intCast(payload.items.len), .little);
+        try out.appendSlice(a, &lb);
+    }
+    try out.appendSlice(a, payload.items);
+    return out.toOwnedSlice(a);
+}
+
+/// 解析 UDP RPC 响应报文（纯函数，可单测）。`Success` 字段缺席即 false（对齐 C# 序列化语义）。
+pub fn parseRpcReply(a: std.mem.Allocator, bytes: []const u8) ?RpcReply {
+    if (bytes.len < 4) return null;
+    const mode = bytes[0] >> 6;
+    if (mode != 2 and mode != 3) return null;
+    var len: usize = std.mem.readInt(u16, bytes[2..4], .little);
+    var off: usize = 4;
+    if (len == 0xFFFF) {
+        if (bytes.len < 8) return null;
+        len = std.mem.readInt(u32, bytes[4..8], .little);
+        off = 8;
+    }
+    if (bytes.len < off + len) return null;
+    const payload = bytes[off .. off + len];
+
+    var pos: usize = 0;
+    const action_len = read7bit(payload, &pos) orelse return null;
+    if (pos + action_len > payload.len) return null;
+    pos += action_len;
+    if (mode == 3) {
+        if (pos + 4 > payload.len) return null;
+        pos += 4; // 错误码
+    }
+
+    var reply = RpcReply{ .success = mode == 2 };
+    if (readU32Le(payload, &pos)) |dl| {
+        if (dl > 0 and pos + dl <= payload.len) {
+            const json = payload[pos .. pos + dl];
+            if (std.json.parseFromSlice(std.json.Value, a, json, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    const obj = parsed.value.object;
+                    var has_success = false;
+                    inline for (.{ "Success", "success" }) |k| {
+                        if (obj.get(k)) |v| {
+                            if (v == .bool) {
+                                reply.success = v.bool;
+                                has_success = true;
+                            }
+                        }
+                    }
+                    if (!has_success) reply.success = false;
+                    inline for (.{ "Message", "message" }) |k| {
+                        if (obj.get(k)) |v| {
+                            if (v == .string) reply.message = a.dupe(u8, v.string) catch "";
+                        }
+                    }
+                    inline for (.{ "ServiceName", "serviceName" }) |k| {
+                        if (obj.get(k)) |v| {
+                            if (v == .string) reply.service_name = a.dupe(u8, v.string) catch "";
+                        }
+                    }
+                }
+            } else |_| {
+                reply.message = a.dupe(u8, json) catch "";
+            }
+        }
+    }
+    return reply;
+}
+
+/// 走 UDP 调星尘本地 RPC（**不受 HTTPS/301 影响**）。`timeout_ms` 为整体等待上限。
+pub fn rpcInvoke(
+    io: std.Io,
+    a: std.mem.Allocator,
+    port: u16,
+    action: []const u8,
+    args_json: []const u8,
+    timeout_ms: u64,
+) RpcOutcome {
+    const req = buildRpcRequest(a, action, args_json) catch return .{ .failed = "报文分配失败" };
+
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(port) };
+    const sock = addr.bind(io, .{ .mode = .dgram }) catch |err| return .{ .failed = @errorName(err) };
+    defer sock.close(io);
+
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .raw = .{ .nanoseconds = timeout_ms * std.time.ns_per_ms },
+        .clock = .awake,
+    } };
+
+    sock.sendTimeout(io, &addr, req, timeout) catch |err| return .{ .failed = @errorName(err) };
+
+    const buf = a.alloc(u8, 64 * 1024) catch return .{ .failed = "响应缓冲分配失败" };
+    const msg = sock.receiveTimeout(io, buf, timeout) catch |err| switch (err) {
+        error.Timeout => return .timeout,
+        else => return .{ .failed = @errorName(err) },
+    };
+    const reply = parseRpcReply(a, msg.data) orelse return .{ .bad_reply = "响应无法解析" };
+    return if (reply.success) .{ .ok = reply } else .{ .rejected = reply };
+}
+
+/// 走 UDP 让星尘重启指定子服务。
+pub fn restartViaRpc(io: std.Io, a: std.mem.Allocator, port: u16, service: []const u8) RpcOutcome {
+    const args = std.fmt.allocPrint(a, "{{\"serviceName\":\"{s}\"}}", .{service}) catch
+        return .{ .failed = "参数分配失败" };
+    return rpcInvoke(io, a, port, rpc_restart_action, args, 20_000);
+}
+
 // ───────────────────────────── 单测 ─────────────────────────────
 
 test "parseConfig：LocalPort / Tls / 明文放行键" {
@@ -456,4 +651,84 @@ test "addLoopbackPlainText：没有该项时插在 </StarAgent> 之前" {
     const got = try addLoopbackPlainText(std.testing.allocator, input);
     defer std.testing.allocator.free(got);
     try std.testing.expect(std.mem.indexOf(u8, got, plain_loopback_line).? < std.mem.indexOf(u8, got, "</StarAgent>").?);
+}
+
+// ── UDP RPC：报文的编码/解码（纯函数）──
+
+/// 构造一个星尘风格的响应报文，供解析测试。
+fn makeRpcReply(a: std.mem.Allocator, mode: u8, action: []const u8, json: []const u8) ![]u8 {
+    var payload: std.ArrayListUnmanaged(u8) = .empty;
+    defer payload.deinit(a);
+    try append7bit(&payload, a, @intCast(action.len));
+    try payload.appendSlice(a, action);
+    if (mode == 3) {
+        var code: [4]u8 = undefined;
+        std.mem.writeInt(i32, &code, 500, .little);
+        try payload.appendSlice(a, &code);
+    }
+    try appendU32Le(&payload, a, @intCast(json.len));
+    try payload.appendSlice(a, json);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.append(a, (mode << 6) | 0x01);
+    try out.append(a, 1);
+    var lb: [2]u8 = undefined;
+    std.mem.writeInt(u16, &lb, @intCast(payload.items.len), .little);
+    try out.appendSlice(a, &lb);
+    try out.appendSlice(a, payload.items);
+    return out.toOwnedSlice(a);
+}
+
+test "buildRpcRequest：头/序号/7bit 动作名/参数长度" {
+    const req = try buildRpcRequest(std.testing.allocator, rpc_restart_action, "{\"serviceName\":\"X\"}");
+    defer std.testing.allocator.free(req);
+    // flag=(0<<6)|1=1，seq=1
+    try std.testing.expectEqual(@as(u8, 0x01), req[0]);
+    try std.testing.expectEqual(@as(u8, 1), req[1]);
+    // action 长度 = 1 字节 7bit
+    try std.testing.expectEqual(@as(u8, @intCast(rpc_restart_action.len)), req[4]);
+    try std.testing.expectEqualStrings(rpc_restart_action, req[5 .. 5 + rpc_restart_action.len]);
+    const args_len = std.mem.readInt(u32, req[5 + rpc_restart_action.len ..][0..4], .little);
+    try std.testing.expectEqual(@as(u32, 19), args_len); // {"serviceName":"X"}
+}
+
+test "parseRpcReply：Success=true 与中文消息" {
+    const a = std.testing.allocator;
+    const bytes = try makeRpcReply(a, 2, rpc_restart_action, "{\"Success\":true,\"Message\":\"服务重启成功\",\"ServiceName\":\"HlktechFenLiu\"}");
+    defer a.free(bytes);
+    const reply = parseRpcReply(a, bytes) orelse return error.ParseFailed;
+    defer {
+        if (reply.message.len > 0) a.free(reply.message);
+        if (reply.service_name.len > 0) a.free(reply.service_name);
+    }
+    try std.testing.expect(reply.success);
+    try std.testing.expectEqualStrings("服务重启成功", reply.message);
+    try std.testing.expectEqualStrings("HlktechFenLiu", reply.service_name);
+}
+
+test "parseRpcReply：Success 缺席即失败（C# 省略默认值语义）" {
+    const a = std.testing.allocator;
+    const bytes = try makeRpcReply(a, 2, rpc_restart_action, "{\"Message\":\"服务不存在\",\"ServiceName\":\"X\"}");
+    defer a.free(bytes);
+    const reply = parseRpcReply(a, bytes) orelse return error.ParseFailed;
+    defer {
+        if (reply.message.len > 0) a.free(reply.message);
+        if (reply.service_name.len > 0) a.free(reply.service_name);
+    }
+    try std.testing.expect(!reply.success);
+    try std.testing.expectEqualStrings("服务不存在", reply.message);
+}
+
+test "parseRpcReply：错误模式（mode=3）带 i32 错误码" {
+    const a = std.testing.allocator;
+    const bytes = try makeRpcReply(a, 3, rpc_restart_action, "{\"Message\":\"boom\"}");
+    defer a.free(bytes);
+    const reply = parseRpcReply(a, bytes) orelse return error.ParseFailed;
+    defer {
+        if (reply.message.len > 0) a.free(reply.message);
+        if (reply.service_name.len > 0) a.free(reply.service_name);
+    }
+    try std.testing.expect(!reply.success);
+    try std.testing.expectEqualStrings("boom", reply.message);
 }
