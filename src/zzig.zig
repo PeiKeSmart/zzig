@@ -135,6 +135,10 @@ pub const profiler = struct {
 /// Zig 版本兼容辅助
 pub const compat = @import("compat.zig");
 
+/// 星尘（Pek.RAgent）本地控制接口：定位/解析其配置、查托管列表、请求重启。
+/// 端口与协议都从星尘配置读，不写死 5501（2026-12-03 线上踩坑）。
+pub const staragent = @import("staragent.zig");
+
 /// 显式 io 文件工具（多线程/服务端场景，不走进程级 currentIo）
 pub const fsio = @import("file/fsio.zig");
 
@@ -510,4 +514,5 @@ test {
     _ = @import("office/xlsx.zig");
     _ = @import("number/decimal.zig");
     _ = @import("time/datetime.zig");
+    _ = @import("staragent.zig"); // 星尘配置解析 / 回环明文放行（漏了这里则其单测从不执行）
 }
