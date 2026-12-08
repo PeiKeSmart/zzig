@@ -240,6 +240,11 @@ pub const config = struct {
     pub const selfheal = @import("config/selfheal.zig");
 };
 
+/// 托管环境契约（启动期致命原因落盘 + 配置未就绪的向导模式）
+pub const host = struct {
+    pub const startup = @import("host/startup.zig");
+};
+
 /// 动态队列（自动扩容的 SPSC 队列）
 pub const logs = struct {
     /// 日志级别与行格式的**单一来源**（对齐 DH.NCore `LogLevel` / `Setting.LogLineFormat`）
@@ -514,6 +519,7 @@ test {
     _ = @import("config/file.zig");
     _ = @import("config/hot.zig");
     _ = @import("config/selfheal.zig");
+    _ = @import("host/startup.zig");
     _ = @import("logs/text_file_log.zig");
     _ = @import("threading/pool.zig");
     _ = @import("threading/timer.zig");

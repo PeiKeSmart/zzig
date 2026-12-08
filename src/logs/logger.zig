@@ -927,6 +927,8 @@ fn reloadLoop(interval_ms: usize) void {
 /// - 配置文件缺失会**自动按模板生成**（带注释）；
 /// - 配置读取失败不致命：退回默认值并记一条 error（服务照常启动，不至于因为一个日志配置打不开）。
 pub fn init(io: std.Io, gpa: std.mem.Allocator, config_path: ?[]const u8) !void {
+    // 标记「已初始化」：之后 `log()` 里的懒初始化不会再来一次（避免双重 init / 重复起线程）。
+    default_init_state.store(1, .release);
     _ = startAsync(default_queue_capacity) catch |e| {
         // 起不了线程就退化成同步写：功能不变，只是调用线程会等 IO
         std.debug.print("[zzig.logger] [ERROR] 异步写线程创建失败（{s}），退回同步写入\n", .{@errorName(e)});
@@ -1314,7 +1316,21 @@ fn emitText(level: Level, thread_id: u64, text: []const u8) void {
     printUtf8Stack(fw.buffered());
 }
 
+/// 默认初始化是否已开始（0 = 尚未，1 = 已开始/已初始化）。
+///
+/// **默认行为**：第一次写日志时自动打开文件日志（`Log/yyyy_MM_dd.log`，按天），
+/// 不需要每个项目自己记得调 `init` —— 以前忘了调就只有控制台、站点目录里看不到按天日志。
+var default_init_state = std.atomic.Value(u8).init(0);
+
+fn ensureDefaultInit() void {
+    // 一次 swap 就够：已完成/已开始时直接返回，无锁、无分配
+    if (default_init_state.swap(1, .acquire) == 1) return;
+    init(compat.currentIo(), std.heap.page_allocator, null) catch {};
+}
+
 fn log(level: Level, comptime fmt: []const u8, args: anytype) void {
+    ensureDefaultInit();
+
     // 级别过滤（对齐 DH.NCore：只输出 >= 配置级别）
     if (!enabled(level)) {
         return;
