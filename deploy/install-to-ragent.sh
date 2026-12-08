@@ -59,10 +59,11 @@ CONFIG_SECRET_KEY="client_secret"        # 该文件里必须非空的键（空 
 
 FROM_DIR=""
 PKG=""
-# **默认 standard（目录就地）—— 与参考项目 HlktechFenLiu 一致**：
-# 应用已就位时直接跑本脚本就能注册成功；要 zip 影子部署再传 --mode shadow +
-# --package（或把 <名称>.zip 放到站点目录）。
-MODE="standard"
+# **默认 shadow（全局规范：升级一律走影子模式）**。两种形态都是影子运行：
+#   · 有 zip（--package 或站点目录下已有 <名称>.zip）→ 星尘解压到 ../shadow/<名称>-<hash>
+#   · 只有目录 → 星尘把整个目录复制到 ../shadow/<名称>-<hash> 运行（数据留站点目录）
+# 要就地运行（不推荐）才传 --mode standard。
+MODE="shadow"
 ARGS=""
 URLS=""
 AGENT_EXE=""
@@ -390,7 +391,7 @@ echo "  入口程序：$ENTRY_NAME"
 echo "  就绪检查：$HEALTH"
 
 if [ "$MODE" = "shadow" ] && [ -z "$PKG" ] && [ ! -f "$ZIP_PATH" ] && [ ! -f "$DIR/$ZIP_NAME" ]; then
-    echo "提示：shadow 模式没有部署包，将在 [1/5] 自动降级为 standard（目录就地）" >&2
+    echo "提示：shadow 模式但没有部署包 → 按目录形态运行（星尘把站点目录复制到影子，数据留站点目录）" >&2
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -437,18 +438,12 @@ elif [ -n "$FROM_DIR" ]; then
     chmod +x "$ENTRY" 2>/dev/null || true
     echo "      入口程序：$ENTRY"
 else
-    # 要求 shadow 但既没给 --package、站点目录也没有 <名称>.zip →
-    # **自动降级 standard（就地运行）**，不报错退出。
-    # 与星尘行为一致：没 zip 时影子模式本就降级为标准模式；
-    # 也与参考项目「目录已就位直接跑」的用法一致。
-    if [ "$MODE" = "shadow" ] && [ ! -f "$ZIP_PATH" ]; then
-        echo "      提示：要求 shadow，但既没给 --package、站点目录也没有 $ZIP_NAME" >&2
-        echo "            → 自动按 standard（目录就地）继续；要影子部署请重跑并加 --mode shadow --package <zip>" >&2
-        MODE="standard"
-    fi
-    if [ "$MODE" = "shadow" ]; then
+    if [ "$MODE" = "shadow" ] && [ -f "$ZIP_PATH" ]; then
         ENTRY="$ZIP_PATH"
     else
+        # 目录形态（shadow 且无 zip，或显式 standard）：找站点目录里的入口程序。
+        # shadow 时星尘会把整个目录复制到 ../shadow/<名称>-<hash> 运行
+        # （多文件应用分支会排除 Data/Log/Temp/Cache），配置/数据靠 BasePath 留在站点目录。
         ENTRY=$(find_entry "$DIR" "$NAME" "$ENTRY_NAME" || true)
         if [ -z "$ENTRY" ]; then
             echo "错误：站点目录中未找到入口程序（$ENTRY_NAME / $NAME / 唯一可执行文件）：$DIR（可用 --from-dir 同步）" >&2
@@ -456,7 +451,11 @@ else
             exit 1
         fi
         chmod +x "$ENTRY" 2>/dev/null || true
-        echo "      使用既有应用：$ENTRY"
+        if [ "$MODE" = "shadow" ]; then
+            echo "      使用既有应用（目录形态，影子运行）：$ENTRY"
+        else
+            echo "      使用既有应用（standard 就地运行）：$ENTRY"
+        fi
     fi
 fi
 

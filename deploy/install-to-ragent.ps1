@@ -60,10 +60,12 @@ param(
     [string]$FromDir,
     # 部署包（zip，影子模式；与 -FromDir 二选一）
     [string]$PackagePath,
-    # 部署模式：**默认 standard（目录就地）—— 与参考项目 HlktechFenLiu 一致**；
-    # shadow 需 zip 部署包（或站点目录下已有 <名称>.zip），缺包会自动降级 standard
+    # 部署模式：**默认 shadow（全局规范：升级一律走影子）**。两种形态都是影子运行：
+    #   有 zip（-PackagePath 或站点目录已有 <名称>.zip）→ 星尘解压到 ..\shadow\<名称>-<hash>
+    #   只有目录 → 星尘把整个目录复制到 ..\shadow\<名称>-<hash> 运行（数据留站点目录）
+    # 要就地运行（不推荐）才传 -Mode standard。
     [ValidateSet('standard', 'shadow')]
-    [string]$Mode = 'standard',
+    [string]$Mode = 'shadow',
     # 从源码构建（zig build -Doptimize=ReleaseFast --prefix <-FromDir>）
     [switch]$Publish,
     # 构建优化档（仅 -Publish 生效）
@@ -452,7 +454,7 @@ if ($HealthCheck) { Write-Info "健康检查：$HealthCheck" }
 if ($Urls) { Write-Info "监听地址：$Urls（已追加 --listen）" }
 
 if ($Mode -eq 'shadow' -and -not $PackagePath -and -not (Test-Path $zipPath)) {
-    Write-Warn "shadow 模式没有部署包（-PackagePath / $zipName）→ 将在 [2/5] 自动降级为 standard（目录就地）"
+    Write-Info "shadow 模式但没有部署包 → 按目录形态运行（星尘把站点目录复制到影子，数据留站点目录）"
 }
 
 if ($DryRun) {
@@ -504,26 +506,21 @@ elseif ($FromDir -and -not $SkipSync) {
     Write-Info "入口程序：$entryFile"
 }
 else {
-    if ($Mode -eq 'shadow') {
-        # 缺包不报错退出：自动降级 standard（与星尘「无 zip 降级标准模式」及参考项目用法一致）
-        if (-not (Test-Path $zipPath)) {
-            Write-Warn "要求 shadow，但站点目录没有 $zipName → 自动按 standard（目录就地）继续"
-            Write-Warn "  要影子部署请重跑并加 -Mode shadow -PackagePath <zip>"
-            $Mode = 'standard'
-        }
-    }
-    if ($Mode -eq 'shadow') {
+    if ($Mode -eq 'shadow' -and (Test-Path $zipPath)) {
         $entryFile = $zipPath
-        Write-Info "使用既有部署包：$zipPath"
+        Write-Info "使用既有部署包（影子解压运行）：$zipPath"
     }
     else {
+        # 目录形态（shadow 且无 zip，或显式 standard）：shadow 时星尘会把整个目录
+        # 复制到 ..\shadow\<名称>-<hash> 运行，配置/数据靠 BasePath 留在站点目录。
         $exe = Find-EntryExe -dir $SiteDir -name $ServiceName -entryExe $EntryExe
         if (-not $exe) {
             Write-EntryMissingHint -dir $SiteDir
             throw "站点目录中未找到入口程序（$EntryExe / $ServiceName / 唯一 exe）：$SiteDir（可加 -FromDir / -Publish / -SiteDir）"
         }
         $entryFile = $exe.FullName
-        Write-Info "使用既有应用：$entryFile"
+        if ($Mode -eq 'shadow') { Write-Info "使用既有应用（目录形态，影子运行）：$entryFile" }
+        else { Write-Info "使用既有应用（standard 就地运行）：$entryFile" }
     }
 }
 
