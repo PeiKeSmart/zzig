@@ -59,8 +59,10 @@ CONFIG_SECRET_KEY="client_secret"        # 该文件里必须非空的键（空 
 
 FROM_DIR=""
 PKG=""
-# 默认影子运行（星尘托管副本、源程序可覆盖即升级）；要就地运行传 --mode standard
-MODE="shadow"
+# **默认 standard（目录就地）—— 与参考项目 HlktechFenLiu 一致**：
+# 应用已就位时直接跑本脚本就能注册成功；要 zip 影子部署再传 --mode shadow +
+# --package（或把 <名称>.zip 放到站点目录）。
+MODE="standard"
 ARGS=""
 URLS=""
 AGENT_EXE=""
@@ -387,8 +389,8 @@ echo "  子服务名：$NAME"
 echo "  入口程序：$ENTRY_NAME"
 echo "  就绪检查：$HEALTH"
 
-if [ "$MODE" = "shadow" ] && [ -z "$PKG" ] && [ ! -f "$ZIP_PATH" ] && [ ! -f "$DIR/yunjianbang.zip" ]; then
-    echo "警告：shadow 模式需要 --package，或站点目录下已有 $ZIP_NAME" >&2
+if [ "$MODE" = "shadow" ] && [ -z "$PKG" ] && [ ! -f "$ZIP_PATH" ] && [ ! -f "$DIR/$ZIP_NAME" ]; then
+    echo "提示：shadow 模式没有部署包，将在 [1/5] 自动降级为 standard（目录就地）" >&2
 fi
 
 if [ "$DRY_RUN" = 1 ]; then
@@ -435,8 +437,16 @@ elif [ -n "$FROM_DIR" ]; then
     chmod +x "$ENTRY" 2>/dev/null || true
     echo "      入口程序：$ENTRY"
 else
+    # 要求 shadow 但既没给 --package、站点目录也没有 <名称>.zip →
+    # **自动降级 standard（就地运行）**，不报错退出。
+    # 与星尘行为一致：没 zip 时影子模式本就降级为标准模式；
+    # 也与参考项目「目录已就位直接跑」的用法一致。
+    if [ "$MODE" = "shadow" ] && [ ! -f "$ZIP_PATH" ]; then
+        echo "      提示：要求 shadow，但既没给 --package、站点目录也没有 $ZIP_NAME" >&2
+        echo "            → 自动按 standard（目录就地）继续；要影子部署请重跑并加 --mode shadow --package <zip>" >&2
+        MODE="standard"
+    fi
     if [ "$MODE" = "shadow" ]; then
-        [ -f "$ZIP_PATH" ] || { echo "错误：shadow 模式需要站点目录下存在 $ZIP_PATH" >&2; exit 1; }
         ENTRY="$ZIP_PATH"
     else
         ENTRY=$(find_entry "$DIR" "$NAME" "$ENTRY_NAME" || true)

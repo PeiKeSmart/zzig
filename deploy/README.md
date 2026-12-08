@@ -46,7 +46,11 @@ powershell -ExecutionPolicy Bypass -File deploy\install.ps1 -Unregister
 
 ## 设计要点（别改坏）
 
-1. **默认 `shadow`**：星尘托管影子副本，升级 = 覆盖站点目录里的程序文件，自动重建并重启。
+1. **默认 `standard`（目录就地）**：与参考项目 `HlktechFenLiu/zig/deploy` 一致 ——
+   应用已就位时直接 `./install.sh` 就能注册成功。要影子部署传
+   `--mode shadow --package <zip>`（或把 `<名称>.zip` 放到站点目录）；
+   要求 shadow 但缺包时**自动降级 standard** 并提示，不会退出。
+   长期运行推荐 shadow：星尘托管影子副本，升级 = 覆盖站点目录里的程序文件，自动重建并重启。
 2. **数据落点靠 `BasePath`**：星尘对子服务注入 `BasePath=<工作目录>`；影子模式下进程 cwd 是
    `../shadow/<名称>-<hash>`（每次升级换名重建）。程序必须按 `--base` > `BasePath` > cwd 定位
    运行目录 —— **Zig 项目直接用 `zzig.Process.baseDir(init.environ_map, ".")`**，不要各写一遍。

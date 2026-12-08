@@ -60,9 +60,10 @@ param(
     [string]$FromDir,
     # 部署包（zip，影子模式；与 -FromDir 二选一）
     [string]$PackagePath,
-    # 部署模式：shadow（默认，星尘托管副本、覆盖源程序即升级）/ standard（就地运行）
+    # 部署模式：**默认 standard（目录就地）—— 与参考项目 HlktechFenLiu 一致**；
+    # shadow 需 zip 部署包（或站点目录下已有 <名称>.zip），缺包会自动降级 standard
     [ValidateSet('standard', 'shadow')]
-    [string]$Mode = 'shadow',
+    [string]$Mode = 'standard',
     # 从源码构建（zig build -Doptimize=ReleaseFast --prefix <-FromDir>）
     [switch]$Publish,
     # 构建优化档（仅 -Publish 生效）
@@ -451,7 +452,7 @@ if ($HealthCheck) { Write-Info "健康检查：$HealthCheck" }
 if ($Urls) { Write-Info "监听地址：$Urls（已追加 --listen）" }
 
 if ($Mode -eq 'shadow' -and -not $PackagePath -and -not (Test-Path $zipPath)) {
-    Write-Warn "shadow 模式需要部署包：用 -PackagePath 指定，或把 $zipName 放到站点目录"
+    Write-Warn "shadow 模式没有部署包（-PackagePath / $zipName）→ 将在 [2/5] 自动降级为 standard（目录就地）"
 }
 
 if ($DryRun) {
@@ -504,7 +505,14 @@ elseif ($FromDir -and -not $SkipSync) {
 }
 else {
     if ($Mode -eq 'shadow') {
-        if (-not (Test-Path $zipPath)) { throw "shadow 模式需要站点目录下存在 $zipPath" }
+        # 缺包不报错退出：自动降级 standard（与星尘「无 zip 降级标准模式」及参考项目用法一致）
+        if (-not (Test-Path $zipPath)) {
+            Write-Warn "要求 shadow，但站点目录没有 $zipName → 自动按 standard（目录就地）继续"
+            Write-Warn "  要影子部署请重跑并加 -Mode shadow -PackagePath <zip>"
+            $Mode = 'standard'
+        }
+    }
+    if ($Mode -eq 'shadow') {
         $entryFile = $zipPath
         Write-Info "使用既有部署包：$zipPath"
     }
