@@ -2,9 +2,20 @@
 //!
 //! 用法（消费方）：
 //! ```zig
+//! // build.zig（**不要再把 sqlite3.c 复制进每个项目**）
+//! const zzig_dep = b.dependency("zzig", .{ .target = target, .optimize = optimize });
+//! m.addIncludePath(zzig_dep.path("third_party/sqlite"));
+//! m.addCSourceFile(.{
+//!     .file = zzig_dep.path("third_party/sqlite/sqlite3.c"),
+//!     .flags = &.{ "-DSQLITE_THREADSAFE=1", "-DSQLITE_DEFAULT_WAL_SYNCHRONOUS=1",
+//!                  "-DSQLITE_OMIT_LOAD_EXTENSION", "-DSQLITE_ENABLE_COLUMN_METADATA", "-DSQLITE_DQS=0" },
+//! });
+//! m.link_libc = true;
+//! ```
+//! ```zig
+//! // 运行期：注册静态版，避免 zcode / zzig 去 dlopen
 //! zzig.db.sqlite.registerStatic(zzig.db.sqlite_static.lib());
 //! ```
-//! 并在自己的 `build.zig` 里把 `sqlite3.c` 加进可执行模块（`addCSourceFile` + `link_libc`）。
 //!
 //! 为什么需要它：`x86_64-linux-musl` 是**全静态**二进制，没有动态加载器，
 //! `dlopen("libsqlite3.so")` 必然失败 → 驱动只能返回 `SqliteNotAvailable`，

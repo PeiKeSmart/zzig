@@ -42,8 +42,13 @@
         "build.zig",
         "build.zig.zon",
         "src/",
+        // SQLite 官方 amalgamation：**全生态只维护这一份**。
+        // 消费方用 `zzig_dep.path("third_party/sqlite/sqlite3.c")` 引用，
+        // 不再在每个项目里复制 9.5MB（之前 HaiLinXCom / YunJianBangCom 各存一份）。
+        "third_party/",
+        "docs/",
+        "README.md",
         // For example...
         //"LICENSE",
-        //"README.md",
     },
 }
