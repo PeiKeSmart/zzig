@@ -151,6 +151,10 @@ pub const url = @import("net/url.zig");
 /// Cookie 请求头解析（`Cookie: a=1; b=2`）
 pub const cookie = @import("net/cookie.zig");
 
+/// OAuth2 / OIDC **RP** 通用件：PKCE、HS256 本地验签、IdP 客户端、会话 cookie、待完成登录表。
+/// 面向川流云（HLZX.EIP）SSO，但任何标准授权码流程都能用。
+pub const sso = @import("sso.zig");
+
 /// 原生 socket 读超时（Windows AFD / POSIX setsockopt）+ TCP_NODELAY
 pub const socket_timeout = @import("net/socket_timeout.zig");
 /// `Accept-Language` 解析与语言挑选（多语言站点的通用能力）
@@ -490,6 +494,10 @@ test {
     _ = @import("net/socket_timeout.zig");
     _ = @import("net/accept_language.zig");
     _ = @import("net/url_canon.zig");
+    _ = @import("sso/pkce.zig");
+    _ = @import("sso/jwt.zig");
+    _ = @import("sso/session.zig");
+    _ = @import("sso/client.zig");
     _ = @import("http/structured_data.zig");
     _ = @import("http/pek_html.zig");
     _ = @import("http/page_kit.zig");

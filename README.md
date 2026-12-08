@@ -177,6 +177,7 @@ pub fn main() !void {
 | **JSON** | [JSON 解析器教程](docs/json_usage.md) | 高性能 JSON 解析库 |
 | **Web（MVC）** | [Web MVC 一体化](docs/web_mvc.md) | Controller / Razor 子集视图 / 区域（Areas）/ 组件式调用 / wwwroot 静态资源 |
 | **KeeLoq** | [KeeLoq 使用指南](docs/keeloq_usage.md) | HCS30x 跳码遥控 / RKE 分组密码（64 位密钥、528 轮；32 位跳码 + 64 位分组 + 学习） |
+| **SSO（RP）** | [SSO 使用指南](docs/sso_usage.md) | 授权码 + PKCE / HS256 本地验签 / IdP 客户端 / 会话 cookie / 待完成登录表（川流云 HLZX.EIP 接入经验下沉） |
 | **Rolling** | [KeeLoq 使用指南 §8](docs/keeloq_usage.md) | 滚动码防重放校验器（前跳 / 迟到 / 重放 / 超窗 / 失败锁定；位图零分配） |
 | **HCS30x** | [KeeLoq 使用指南 §9-10](docs/keeloq_usage.md) | HCS30x 载荷层（fix / 跳码 / 判别位 / 计数器）＋ PWM 脉冲编解码（400/800 µs） |
 | **File** | (开发中) | 文件和目录操作 |
