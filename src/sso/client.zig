@@ -445,8 +445,7 @@ test "parseTokens 取到字段，缺 access_token 报错" {
     );
 
     // 主项目 `{state, info}` 信封（川流云 /sso/token 实测口径）
-    const env = try parseTokens(a,
-        "{\"state\":\"success\",\"info\":{\"access_token\":\"at.env\",\"expires_in\":3600}}");
+    const env = try parseTokens(a, "{\"state\":\"success\",\"info\":{\"access_token\":\"at.env\",\"expires_in\":3600}}");
     try std.testing.expectEqualStrings("at.env", env.access_token);
     try std.testing.expectEqual(@as(i64, 3600), env.expires_in);
 }
