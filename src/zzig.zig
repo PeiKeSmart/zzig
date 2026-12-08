@@ -236,6 +236,8 @@ pub const config = struct {
     pub const FileText = @import("config/file.zig").FileText;
     pub const FileOptions = @import("config/file.zig").Options;
     pub const getStamp = @import("config/file.zig").getStamp;
+    /// 配置自愈（坏文件备份为 `.bad` 后按模板重建，避免服务被坏配置永久卡死）
+    pub const selfheal = @import("config/selfheal.zig");
 };
 
 /// 动态队列（自动扩容的 SPSC 队列）
@@ -511,6 +513,7 @@ test {
     _ = @import("config/text_keys.zig");
     _ = @import("config/file.zig");
     _ = @import("config/hot.zig");
+    _ = @import("config/selfheal.zig");
     _ = @import("logs/text_file_log.zig");
     _ = @import("threading/pool.zig");
     _ = @import("threading/timer.zig");
