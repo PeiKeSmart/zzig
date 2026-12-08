@@ -24,30 +24,38 @@ pub fn readFileAlloc(io: std.Io, allocator: std.mem.Allocator, path: []const u8,
     if (file.length(io)) |len| {
         if (len > max_bytes) return error.FileTooBig;
 
-        const buf = try allocator.alloc(u8, @intCast(len));
-        errdefer allocator.free(buf);
+        // ★ `len == 0` **不能**直接返回空切片：`/proc`、`/sys` 这类伪文件的 `st_size` 恒为 0，
+        //   但读出来的内容并不空。2026-12-09 实测（WSL）：
+        //   `stat -c %s /proc/self/stat` = 0、`/proc/self/io` = 0、`/proc/uptime` = 0。
+        //   以前这里按 size 分配 0 字节 → 返回空切片 → 后台「服务状态」卡的 CPU/内存/运行时长
+        //   在 Linux 上恒为 0（Windows 走 Win32 API，所以本地开发看不出来）。
+        //   现在长度未知或为 0 一律退化成按块读，真·空文件多一次读到 EOF，代价可忽略。
+        if (len > 0) {
+            const buf = try allocator.alloc(u8, @intCast(len));
+            errdefer allocator.free(buf);
 
-        var read: usize = 0;
-        while (read < buf.len) {
-            const n = try readChunk(io, file, buf[read..]);
-            if (n == 0) break;
-            read += n;
+            var read: usize = 0;
+            while (read < buf.len) {
+                const n = try readChunk(io, file, buf[read..]);
+                if (n == 0) break;
+                read += n;
+            }
+            return buf[0..read];
         }
-        return buf[0..read];
-    } else |_| {
-        // 拿不到长度（某些特殊挂载 / 文件系统对 stat 返回非常规 errno）：
-        // 退化成「按块读到上限」，至少不会因为一个 stat 就把整份配置判死。
-        var list: std.ArrayList(u8) = .empty;
-        errdefer list.deinit(allocator);
-        var chunk: [8192]u8 = undefined;
-        while (true) {
-            const n = try readChunk(io, file, &chunk);
-            if (n == 0) break;
-            if (list.items.len + n > max_bytes) return error.FileTooBig;
-            try list.appendSlice(allocator, chunk[0..n]);
-        }
-        return list.toOwnedSlice(allocator);
+    } else |_| {}
+
+    // 拿不到长度（伪文件 st_size=0 / 某些挂载对 stat 返回非常规 errno）：
+    // 退化成「按块读到上限」，至少不会因为一个 stat 就把整份配置判死。
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(allocator);
+    var chunk: [8192]u8 = undefined;
+    while (true) {
+        const n = try readChunk(io, file, &chunk);
+        if (n == 0) break;
+        if (list.items.len + n > max_bytes) return error.FileTooBig;
+        try list.appendSlice(allocator, chunk[0..n]);
     }
+    return list.toOwnedSlice(allocator);
 }
 
 pub fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
@@ -113,4 +121,31 @@ pub fn absolutePath(io: std.Io, allocator: std.mem.Allocator, path: []const u8) 
     const cwd_abs = try cwd().realPathFileAlloc(io, ".", allocator);
     defer allocator.free(cwd_abs);
     return std.fs.path.resolve(allocator, &.{ cwd_abs, path });
+}
+
+test "fsio.readFileAlloc：st_size 为 0 的伪文件也要读到内容（Linux /proc）" {
+    // 2026-12-09：`/proc/self/stat`、`/proc/self/io`、`/proc/uptime` 的 `st_size` 恒为 0
+    // （WSL 实测 `stat -c %s` 全为 0）。旧实现按 size 分配 0 字节 → 返回空切片，
+    // 导致后台「服务状态」卡在 Linux 上 CPU/内存/运行时长恒为 0。此用例守住这个行为。
+    if (comptime @import("builtin").os.tag != .linux) return error.SkipZigTest;
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const allocator = arena_state.allocator();
+
+    const stat = try readFileAlloc(std.testing.io, allocator, "/proc/self/stat", 4096);
+    try std.testing.expect(stat.len > 0);
+    try std.testing.expect(std.mem.indexOfScalar(u8, stat, ')') != null);
+
+    const up = try readFileAlloc(std.testing.io, allocator, "/proc/uptime", 128);
+    try std.testing.expect(up.len > 0);
+
+    // 真·空文件仍应返回空（不能因为上面的改动把「读不到就报错」变成「读不到就乱返回」）
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_abs = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    const empty_abs = try std.fs.path.join(allocator, &.{ dir_abs, "empty.txt" });
+    try writeFile(std.testing.io, empty_abs, "");
+    const empty = try readFileAlloc(std.testing.io, allocator, empty_abs, 1024);
+    try std.testing.expectEqual(@as(usize, 0), empty.len);
 }
