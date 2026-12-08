@@ -21,19 +21,33 @@ pub fn readFileAlloc(io: std.Io, allocator: std.mem.Allocator, path: []const u8,
     var file = try cwd().openFile(io, path, .{});
     defer file.close(io);
 
-    const len = try file.length(io);
-    if (len > max_bytes) return error.FileTooBig;
+    if (file.length(io)) |len| {
+        if (len > max_bytes) return error.FileTooBig;
 
-    const buf = try allocator.alloc(u8, @intCast(len));
-    errdefer allocator.free(buf);
+        const buf = try allocator.alloc(u8, @intCast(len));
+        errdefer allocator.free(buf);
 
-    var read: usize = 0;
-    while (read < buf.len) {
-        const n = try readChunk(io, file, buf[read..]);
-        if (n == 0) break;
-        read += n;
+        var read: usize = 0;
+        while (read < buf.len) {
+            const n = try readChunk(io, file, buf[read..]);
+            if (n == 0) break;
+            read += n;
+        }
+        return buf[0..read];
+    } else |_| {
+        // 拿不到长度（某些特殊挂载 / 文件系统对 stat 返回非常规 errno）：
+        // 退化成「按块读到上限」，至少不会因为一个 stat 就把整份配置判死。
+        var list: std.ArrayList(u8) = .empty;
+        errdefer list.deinit(allocator);
+        var chunk: [8192]u8 = undefined;
+        while (true) {
+            const n = try readChunk(io, file, &chunk);
+            if (n == 0) break;
+            if (list.items.len + n > max_bytes) return error.FileTooBig;
+            try list.appendSlice(allocator, chunk[0..n]);
+        }
+        return list.toOwnedSlice(allocator);
     }
-    return buf[0..read];
 }
 
 pub fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
@@ -43,9 +57,11 @@ pub fn writeFile(io: std.Io, path: []const u8, bytes: []const u8) !void {
 }
 
 /// 原子写：先写 `<path>.tmp`，再替换目标（Windows 上先删目标再改名）。
+/// 失败时清掉 `.tmp`，不把半成品留在用户目录里。
 pub fn writeFileAtomic(io: std.Io, allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
     const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
     defer allocator.free(tmp);
+    errdefer cwd().deleteFile(io, tmp) catch {};
     try writeFile(io, tmp, bytes);
     try replaceFile(io, tmp, path);
 }

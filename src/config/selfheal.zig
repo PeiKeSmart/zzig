@@ -27,6 +27,21 @@ pub const Report = struct {
     backup: []const u8 = "",
 };
 
+/// 失败现场：**哪一步、对哪个路径、原始错误名**。
+///
+/// 只报一个 `error.Unexpected` 等于没报 —— 运维既不知道是读、写还是权限，
+/// 也拿不到下一步。调用方在 `load` 返回错误后打印本结构即可定位。
+pub const Diag = struct {
+    /// 失败环节（中文短语，如「读取配置」「重建配置」「创建配置目录」）。
+    step: []const u8 = "",
+    /// 该环节操作的路径。
+    path: []const u8 = "",
+    /// 原始错误名（`@errorName`）。
+    reason: []const u8 = "",
+    /// 主配置写失败时，模板是否已兜底写到 `<路径>.healed`（供人工覆盖）。
+    fallback: []const u8 = "",
+};
+
 pub const Options = struct {
     /// 单文件上限，防误读超大文件（默认 1 MB）。
     max_bytes: usize = 1024 * 1024,
@@ -36,6 +51,8 @@ pub const Options = struct {
     max_backup_attempts: usize = 100,
     /// 文件不存在时是否按模板生成。
     create_on_missing: bool = true,
+    /// 可选：失败时填现场（调用方提供；内部字符串均为静态或调用方内存）。
+    diag: ?*Diag = null,
 };
 
 pub fn Result(comptime T: type) type {
@@ -54,7 +71,7 @@ pub fn Result(comptime T: type) type {
 /// 错误：
 /// - `error.FileNotFound`：`create_on_missing = false` 且文件不存在；
 /// - `error.NotAFile`：路径存在但不是普通文件（目录 / 设备），**不会删除任何东西**；
-/// - 重建写盘失败：原样传出文件系统错误（此时调用方应打印检查清单后退出）。
+/// - 重建写盘失败：原样传出文件系统错误（此时 `opts.diag` 已填好是哪个环节失败）。
 pub fn load(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -65,26 +82,70 @@ pub fn load(
     opts: Options,
 ) !Result(T) {
     const a = allocator;
+    if (opts.diag) |d| d.* = .{};
 
-    const stat: ?std.Io.File.Stat = fsio.statFile(io, path) catch null;
-    if (stat) |st| {
-        // 目录 / 设备文件：写不进去也不该乱动，交给调用方报「路径占位」。
-        if (st.kind != .file) return error.NotAFile;
-    } else if (opts.create_on_missing) {
-        try fsio.ensureParent(io, path);
-        try fsio.writeFileAtomic(io, a, path, template);
-        return .{ .value = try parse(a, template) };
-    } else {
-        return error.FileNotFound;
+    // **不要先 stat 再决定「存在/不存在」**：stat 失败的原因很多（权限、文件被独占锁定、
+    // 特殊挂载的怪 errno），把它当成「不存在」就会去写模板 —— 那等于用一个错误判断去覆盖
+    // 用户文件，写不进去还会留下 `.tmp` 垃圾（2026-12-08 实测踩到：锁定的配置被走到
+    // 「生成配置模板」分支）。正确顺序是**先读**：读到了就以内容为准。
+    const text = fsio.readFileAlloc(io, a, path, opts.max_bytes) catch |err| {
+        // 读失败后用 stat 分类，而不是拿读的错误名当结论：
+        // Windows 上读目录可能报 `FileNotFound`，Linux 报 `IsDir` —— 只有 stat 看得准。
+        const st: ?std.Io.File.Stat = fsio.statFile(io, path) catch null;
+        if (st) |s| {
+            if (s.kind != .file) {
+                note(opts.diag, "配置文件类型异常", path, error.NotAFile);
+                return error.NotAFile;
+            }
+            // 存在且是普通文件，但读不出内容（权限 / 被锁定 / 文件系统异常）：
+            // 拿不到内容就备份不了，直接按模板重建；重建也失败时 diag 指向「重建配置」
+            // 并兜底写 `.healed`。
+            note(opts.diag, "读取配置", path, err);
+            return heal(io, a, T, path, template, parse, null, @errorName(err), opts);
+        }
+        if (err != error.FileNotFound) {
+            note(opts.diag, "读取配置", path, err);
+            return heal(io, a, T, path, template, parse, null, @errorName(err), opts);
+        }
+        // 确认不存在（stat 也 FileNotFound）才生成模板。
+        if (!opts.create_on_missing) {
+            note(opts.diag, "配置文件不存在", path, err);
+            return error.FileNotFound;
+        }
+        fsio.ensureParent(io, path) catch |e| {
+            note(opts.diag, "创建配置目录", path, e);
+            return e;
+        };
+        fsio.writeFileAtomic(io, a, path, template) catch |e| {
+            note(opts.diag, "生成配置模板", path, e);
+            return e;
+        };
+        const v = parse(a, template) catch |e| {
+            note(opts.diag, "解析内置模板", path, e);
+            return e;
+        };
+        return .{ .value = v };
+    };
+    // 读到 0 字节时再确认一次「是不是普通文件」：Windows 上打开目录也能「成功」读到 0 字节，
+    // 若直接当坏配置去重建，就会拿模板去顶一个目录（写失败报 IsDir，语义也错）。
+    if (text.len == 0) {
+        if (fsio.statFile(io, path)) |st| {
+            if (st.kind != .file) {
+                note(opts.diag, "配置文件类型异常", path, error.NotAFile);
+                return error.NotAFile;
+            }
+        } else |_| {}
     }
 
-    const text = fsio.readFileAlloc(io, a, path, opts.max_bytes) catch |err| {
-        return heal(io, a, T, path, template, parse, null, @errorName(err), opts);
-    };
     const value = parse(a, text) catch |err| {
+        note(opts.diag, "解析配置", path, err);
         return heal(io, a, T, path, template, parse, text, @errorName(err), opts);
     };
     return .{ .value = value };
+}
+
+fn note(diag: ?*Diag, step: []const u8, path: []const u8, err: anyerror) void {
+    if (diag) |d| d.* = .{ .step = step, .path = path, .reason = @errorName(err) };
 }
 
 fn heal(
@@ -99,10 +160,29 @@ fn heal(
     opts: Options,
 ) !Result(T) {
     const backup = if (text) |t| backupTo(a, io, path, t, opts) else "";
-    try fsio.ensureParent(io, path);
-    try fsio.writeFileAtomic(io, a, path, template);
+    fsio.ensureParent(io, path) catch |e| {
+        note(opts.diag, "创建配置目录", path, e);
+        return e;
+    };
+    fsio.writeFileAtomic(io, a, path, template) catch |e| {
+        note(opts.diag, "重建配置", path, e);
+        // 兜底：主文件写不进去时（只读文件 / 目录不可写），至少把模板落到旁边，
+        // 运维可以 `cp <路径>.healed <路径>` 手工覆盖；否则只能看到一个错误名。
+        if (opts.diag) |d| {
+            if (std.fmt.allocPrint(a, "{s}.healed", .{path})) |alt| {
+                if (fsio.writeFileAtomic(io, a, alt, template)) {
+                    d.fallback = alt;
+                } else |_| {}
+            } else |_| {}
+        }
+        return e;
+    };
+    const v = parse(a, template) catch |e| {
+        note(opts.diag, "解析内置模板", path, e);
+        return e;
+    };
     return .{
-        .value = try parse(a, template),
+        .value = v,
         .report = .{ .reason = reason, .backup = backup },
     };
 }
