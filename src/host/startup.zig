@@ -61,7 +61,39 @@ pub fn fatal(io: std.Io, base: []const u8, text: []const u8) noreturn {
     eprint(io, text);
     std.process.exit(2);
 }
+// ============ 启动里程碑（崩溃/秒退时定位停在哪一步）============
 
+var trace_path: ?[]const u8 = null;
+var trace_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+/// 设置 `{base}/Log/startup-trace.log`（幂等）。之后 `tracef` 会往它追加里程碑。
+pub fn initTrace(io: std.Io, base: []const u8) void {
+    if (trace_path != null) return;
+    var b1: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = std.fmt.bufPrint(&b1, "{s}/Log", .{base}) catch return;
+    std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    const path = std.fmt.bufPrint(&trace_buf, "{s}/startup-trace.log", .{dir}) catch return;
+    trace_path = path;
+}
+
+/// 追加一条启动里程碑（带毫秒时间）。**崩溃/被托管方杀掉时，最后一条就是它走到的地方**。
+///
+/// 为什么需要：托管方吞掉 stderr，若进程在初始化早期 panic，`startup-error.log` 也来不及写，
+/// 运维只能看到「进程已退出」。有了里程碑，至少能看出停在 config / db / schema / listen 哪一步。
+pub fn tracef(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    const path = trace_path orelse return;
+    const a = std.heap.page_allocator;
+    var line_buf: [1024]u8 = undefined;
+    const ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    const body = std.fmt.bufPrint(&line_buf, fmt, args) catch return;
+    const line = std.fmt.allocPrint(a, "{d} {s}\n", .{ ms, body }) catch return;
+    defer a.free(line);
+    const prev = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(256 * 1024)) catch "";
+    defer if (prev.len > 0) a.free(prev);
+    const joined = std.mem.concat(a, u8, &.{ prev, line }) catch return;
+    defer a.free(joined);
+    std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = joined }) catch {};
+}
 // ============ 文件日志：按天落盘 ============
 
 pub const LoggingOptions = struct {
