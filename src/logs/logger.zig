@@ -641,56 +641,27 @@ fn isKnownConfigKey(name: []const u8) bool {
     return false;
 }
 
-/// `LogPath` 纠正结果。
-const LogPathFix = struct {
-    /// 是否被修正过
-    fixed: bool = false,
-    /// 原值（指向配置 arena，只在本次加载内有效）
-    original: []const u8 = "",
+/// `LogPath` 检查结果：**只用于告警**，不修改配置。
+///
+/// 2026-12-08 用户要求：「日志为什么要做迁移，我不理解，就算是换了目录，之前的日志也不应该
+/// 跟过来」。旧实现会在首次启动把 `LogPath = "../../Log"` 一次性改成 `Log`、并写
+/// `.logger-path-migrated` 标记（导致站点根多一个莫名空白文件）。日志是用户的东西，
+/// 程序不该悄悄改写配置 —— 现在只提示，路径**原样使用**。
+const LogPathHint = struct {
+    /// `LogPath` 是否含 `..`（会写到基准目录之外）
+    escapes: bool = false,
 };
 
-/// 把「越出基准目录」的 `LogPath` 收敛为 `Log`（返回是否发生修正）。
-///
-/// **只在一次性迁移时调用**（见 `logPathMigrated`）：
-/// 旧配置 `LogPath = "../../Log"` 会相对数据目录上溯两级，日志落到 `/Log` 或 `/opt/Log`，
-/// 于是「程序目录下怎么找都没有」。迁移一次后写标记，之后**任何**值（含手工 / 在线配置）
-/// 都原样使用，**绝不再重置**（2026-11-25 用户要求：后面改了就不能再重置）。
-fn sanitizeLogPath(cfg: *Config) LogPathFix {
+/// 检查 `LogPath` 是否相对上溯出基准目录（如 `../../Log`）；不修改任何值。
+fn checkLogPath(cfg: *const Config) LogPathHint {
     if (cfg.LogPath.len == 0 or std.fs.path.isAbsolute(cfg.LogPath)) return .{};
     if (log_base_dir.len == 0) return .{};
 
     var it = std.mem.tokenizeAny(u8, cfg.LogPath, "/\\");
     while (it.next()) |segment| {
-        if (std.mem.eql(u8, segment, "..")) {
-            const original = cfg.LogPath;
-            cfg.LogPath = "Log";
-            return .{ .fixed = true, .original = original };
-        }
+        if (std.mem.eql(u8, segment, "..")) return .{ .escapes = true };
     }
     return .{};
-}
-
-/// 迁移标记文件名（放数据目录根）。存在 = 「旧日志路径已迁移过一次」。
-const migrated_marker_name = ".logger-path-migrated";
-
-fn migratedMarkerPath(buf: []u8) ?[]const u8 {
-    if (log_base_dir.len == 0) return null;
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ log_base_dir, migrated_marker_name }) catch null;
-}
-
-/// 是否已完成一次性迁移（无基准目录时视为已完成 = 不做任何自动修改）。
-fn logPathMigrated(io: std.Io) bool {
-    var buf: [512]u8 = undefined;
-    const marker = migratedMarkerPath(&buf) orelse return true;
-    return fsio.exists(io, marker);
-}
-
-fn markLogPathMigrated(io: std.Io, gpa: std.mem.Allocator) void {
-    var buf: [512]u8 = undefined;
-    const marker = migratedMarkerPath(&buf) orelse return;
-    fsio.writeFileAtomic(io, gpa, marker, "1\n") catch |e| {
-        warn("日志路径迁移标记写入失败（{s}）：{s}；下次启动会再迁移一次", .{ marker, @errorName(e) });
-    };
 }
 
 /// 审计配置文本：缺了哪些键、有没有注释、多出哪些未知键。
@@ -783,17 +754,15 @@ pub fn loadConfigFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) !voi
         backupBadConfig(io, gpa, path, file.current(), @errorName(e));
         return e;
     };
-    const migrated = logPathMigrated(io);
-    const path_fix = if (migrated) LogPathFix{} else sanitizeLogPath(&cfg);
-    if (path_fix.fixed) {
-        warn("日志配置 LogPath=\"{s}\" 越出数据目录（基准 {s}），已一次性改为 \"Log\"（原文件备份 .old；以后手工/在线改的值不会再重置）", .{ path_fix.original, log_base_dir });
+    const path_hint = checkLogPath(&cfg);
+    if (path_hint.escapes) {
+        warn("日志配置 LogPath=\"{s}\" 含 \"..\"，会写到站点目录之外（基准 {s}）；建议改成 \"Log\"。本次按原值使用，不修改配置", .{ cfg.LogPath, log_base_dir });
     }
 
     try applyConfig(io, gpa, cfg);
-    if (!migrated) markLogPathMigrated(io, gpa);
 
-    // 自愈：缺项 / 无注释 / 多余项 / LogPath 被纠正 都重写（失败只告警，绝不影响已生效的配置）
-    if (audit.missing > 0 or !audit.has_comment or audit.unknown.items.len > 0 or path_fix.fixed) {
+    // 自愈：缺项 / 无注释 / 多余项 都重写（失败只告警，绝不影响已生效的配置）
+    if (audit.missing > 0 or !audit.has_comment or audit.unknown.items.len > 0) {
         repairConfigFile(io, gpa, &file, cfg, audit) catch |e| {
             warn("日志配置自愈失败（{s}），继续使用当前生效配置：{s}", .{ path, @errorName(e) });
         };
@@ -837,20 +806,18 @@ pub fn reloadIfChanged(io: std.Io) !bool {
         err("日志配置 {s} 字段解码失败（{s}），继续使用上一份生效配置", .{ src.file.path, @errorName(e) });
         return false;
     };
-    // 热加载同样只迁移一次（标记存在后，人工/在线配置改成什么都不再被改写）
-    const migrated = logPathMigrated(src.io);
-    const path_fix = if (migrated) LogPathFix{} else sanitizeLogPath(&cfg);
-    if (path_fix.fixed) {
-        warn("日志配置 LogPath=\"{s}\" 越出数据目录（基准 {s}），已一次性改为 \"Log\"（以后手工/在线改的值不会再重置）", .{ path_fix.original, log_base_dir });
+    // 热加载同样只提示、不改值（与首次加载同一口径）
+    const path_hint = checkLogPath(&cfg);
+    if (path_hint.escapes) {
+        warn("日志配置 LogPath=\"{s}\" 含 \"..\"，会写到站点目录之外（基准 {s}）；建议改成 \"Log\"。本次按原值使用，不修改配置", .{ cfg.LogPath, log_base_dir });
     }
 
     try applyConfig(src.io, src.gpa, cfg);
-    if (!migrated) markLogPathMigrated(src.io, src.gpa);
 
-    // 热加载同样自愈：外部编辑把键删了/拼错了/注释删了/LogPath 写回旧值，都一并纠正
+    // 热加载同样自愈：外部编辑把键删了/拼错了/注释删了，都一并补齐
     // （`file.save` 会刷新版本戳，所以不会因为自己这次重写又触发下一轮重载）
     const audit = auditConfigText(aa, src.file.current(), table);
-    if (audit.missing > 0 or !audit.has_comment or audit.unknown.items.len > 0 or path_fix.fixed) {
+    if (audit.missing > 0 or !audit.has_comment or audit.unknown.items.len > 0) {
         repairConfigFile(src.io, src.gpa, &src.file, cfg, audit) catch |e| {
             warn("日志配置自愈失败（{s}），继续使用当前生效配置：{s}", .{ src.file.path, @errorName(e) });
         };
