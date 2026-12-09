@@ -1034,6 +1034,12 @@ const RenderCtx = struct {
     sub_views: usize = 0,
     depth: usize = 0,
     err: ?[]const u8 = null,
+    /// `Model.lang` 的键→文案索引（**懒建一次**，之后 O(1)）。
+    ///
+    /// 2026-12-09 实测：旧实现每次 `@T("x")` 都把 `Model.lang` 的 108 个键线性扫一遍，
+    /// 后台列表页 120 个 `@T(...)` × 108 次中文串比较 ≈ 1.3 万次 `mem.eql` —— 渲染时间的大头。
+    lang_index: ?std.StringHashMapUnmanaged([]const u8) = null,
+    lang_index_ready: bool = false,
 };
 
 fn renderFail(rc: *RenderCtx, comptime fmt: []const u8, args: anytype) anyerror {
@@ -1055,15 +1061,33 @@ fn renderNodes(
             .text => |text| try writeStatic(rc, writer, text),
             .write => |expr| {
                 const v = try eval(rc, expr, head);
-                const text = try v.textAlloc(rc.allocator);
-                try value.writeEscapedHtml(writer, text);
-                rc.allocator.free(text);
+                // 常见类型直接写（不分配）：一个列表页有上百个 `@row.xxx`，
+                // 旧实现每个都 `textAlloc` + `free`（arena 里 free 不回收，等于每次多一次分配）。
+                switch (v) {
+                    .string => |text| try value.writeEscapedHtml(writer, text),
+                    .integer => |i| try writer.print("{d}", .{i}),
+                    .boolean => |b| try writer.writeAll(if (b) "true" else "false"),
+                    .null => {},
+                    else => {
+                        const text = try v.textAlloc(rc.allocator);
+                        defer rc.allocator.free(text);
+                        try value.writeEscapedHtml(writer, text);
+                    },
+                }
             },
             .write_raw => |expr| {
                 const v = try eval(rc, expr, head);
-                const text = try v.textAlloc(rc.allocator);
-                try writer.writeAll(text);
-                rc.allocator.free(text);
+                switch (v) {
+                    .string => |text| try writer.writeAll(text),
+                    .integer => |i| try writer.print("{d}", .{i}),
+                    .boolean => |b| try writer.writeAll(if (b) "true" else "false"),
+                    .null => {},
+                    else => {
+                        const text = try v.textAlloc(rc.allocator);
+                        defer rc.allocator.free(text);
+                        try writer.writeAll(text);
+                    },
+                }
             },
             .translate => |key| {
                 const text = try renderTranslate(rc, key);
@@ -1218,16 +1242,25 @@ fn renderSubTemplate(rc: *RenderCtx, template: *Template, model: Value, writer: 
 /// 与 `Raw(...)` 同级），所以这里直接读 `Model.lang` 对象的同名键 —— 与 C# `T(key)` 的
 /// 「有翻译用翻译、没翻译用键名」语义完全一致，且不需要在模型上挂函数。
 fn renderTranslate(rc: *RenderCtx, key: []const u8) ![]const u8 {
-    if (rc.model == .object) {
-        for (rc.model.object) |field| {
-            if (!std.mem.eql(u8, field.name, "lang")) continue;
-            if (field.value != .object) break;
-            for (field.value.object) |entry| {
-                if (!std.mem.eql(u8, entry.name, key)) continue;
-                if (entry.value == .string) return entry.value.string;
+    if (!rc.lang_index_ready) {
+        rc.lang_index_ready = true;
+        if (rc.model == .object) {
+            for (rc.model.object) |field| {
+                if (!std.mem.eql(u8, field.name, "lang")) continue;
+                if (field.value != .object) break;
+                var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+                map.ensureTotalCapacity(rc.allocator, @intCast(field.value.object.len)) catch break;
+                for (field.value.object) |entry| {
+                    if (entry.value != .string) continue;
+                    map.putAssumeCapacity(entry.name, entry.value.string);
+                }
+                rc.lang_index = map;
+                break;
             }
-            break;
         }
+    }
+    if (rc.lang_index) |map| {
+        if (map.get(key)) |text| return text;
     }
     return key;
 }
@@ -1422,6 +1455,13 @@ pub const ViewRenderer = struct {
     path_base: []const u8 = "",
 
     cache: std.StringHashMapUnmanaged(CacheEntry) = .empty,
+    /// `controller\x00view` → 已解析出的视图路径（**避免每请求重做磁盘探测**）。
+    ///
+    /// 2026-12-09 实测：后台列表页 `resolve + loadTemplate` 热态仍要 290 µs（占总渲染 1.1 ms 的 25%），
+    /// 其中大头是逐候选 `fsio.exists`（Windows 上一个 stat 几十 µs）。
+    /// 注意：**只缓存路径**，模板内容仍按 `mtime + size` 校验（改视图立即生效）；
+    /// 新增视图文件需要清缓存（[`clearResolved`]，后台「清缓存」入口已调用）或重启。
+    resolved: std.StringHashMapUnmanaged([]const u8) = .empty,
     arenas: std.ArrayList(*std.heap.ArenaAllocator) = .empty,
     mutex: std.Io.Mutex = .init,
     /// 组件注册表（由 App 注入；`null` 时模板里的组件调用会报错）
@@ -1445,6 +1485,9 @@ pub const ViewRenderer = struct {
         var it = self.cache.iterator();
         while (it.next()) |entry| self.allocator.free(entry.key_ptr.*);
         self.cache.deinit(self.allocator);
+
+        self.clearResolved();
+        self.resolved.deinit(self.allocator);
 
         self.clearFallbackSources();
         self.fallback_sources.deinit(self.allocator);
@@ -1536,7 +1579,7 @@ pub const ViewRenderer = struct {
         view: []const u8,
         model: Value,
     ) RenderOutcome {
-        const path = switch (self.resolve(arena, controller, view) catch |e| {
+        const path = switch (self.resolveCached(arena, controller, view) catch |e| {
             return .{ .fail = std.fmt.allocPrint(arena, "视图解析失败：{s}", .{@errorName(e)}) catch "视图解析失败" };
         }) {
             .path => |path| path,
@@ -1566,7 +1609,7 @@ pub const ViewRenderer = struct {
             if (depth >= 8) return .{ .fail = "布局嵌套超过 8 层（可能存在循环引用）" };
             depth += 1;
 
-            const layout_path = switch (self.resolve(arena, controller, name) catch |e| {
+            const layout_path = switch (self.resolveCached(arena, controller, name) catch |e| {
                 return .{ .fail = std.fmt.allocPrint(arena, "布局解析失败：{s}", .{@errorName(e)}) catch "布局解析失败" };
             }) {
                 .path => |p| p,
@@ -1586,6 +1629,54 @@ pub const ViewRenderer = struct {
         }
 
         return .{ .html = html };
+    }
+
+    /// 带缓存的视图路径解析（热路径）：命中直接返回，未命中才做磁盘探测并把结果存起来。
+    ///
+    /// - 缓存值用 `self.allocator` 长期持有（不进请求 arena），所以同一个路径可以跨请求复用；
+    /// - 并发写用同一把 `mutex`；**探测本身不持锁**（会做 IO），探测完再加锁写入，
+    ///   并发下可能重复探测一次，但结果相同、无覆盖风险（后者用已有的）。
+    fn resolveCached(
+        self: *ViewRenderer,
+        arena: std.mem.Allocator,
+        controller: []const u8,
+        view: []const u8,
+    ) !ResolveResult {
+        const key = std.fmt.allocPrint(arena, "{s}\x00{s}", .{ controller, view }) catch
+            return self.resolve(arena, controller, view);
+
+        self.mutex.lockUncancelable(self.io);
+        const hit = self.resolved.get(key);
+        self.mutex.unlock(self.io);
+        if (hit) |path| return .{ .path = path };
+
+        const result = try self.resolve(arena, controller, view);
+        if (result == .path) {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+            if (self.resolved.getEntry(key)) |existing| {
+                return .{ .path = existing.value_ptr.* };
+            }
+            const owned_key = self.allocator.dupe(u8, key) catch return result;
+            const owned_path = self.allocator.dupe(u8, result.path) catch {
+                self.allocator.free(owned_key);
+                return result;
+            };
+            self.resolved.put(self.allocator, owned_key, owned_path) catch {
+                self.allocator.free(owned_key);
+                self.allocator.free(owned_path);
+            };
+        }
+        return result;
+    }
+
+    /// 清空视图路径缓存（新增/重命名视图文件后调用；模板内容仍按 `mtime` 自动刷新）。
+    pub fn clearResolved(self: *ViewRenderer) void {
+        var it = self.resolved.keyIterator();
+        while (it.next()) |key| self.allocator.free(key.*);
+        var vit = self.resolved.valueIterator();
+        while (vit.next()) |path| self.allocator.free(path.*);
+        self.resolved.clearRetainingCapacity();
     }
 
     /// 按约定解析视图路径（返回第一条存在的）。
@@ -1871,7 +1962,10 @@ fn writeStatic(rc: *RenderCtx, writer: *std.Io.Writer, text: []const u8) !void {
 }
 
 fn renderOnce(rc: *RenderCtx, template: *Template, arena: std.mem.Allocator) ![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
+    // 预分配起步容量：默认 `init` 从 0 开始，后台列表页 22 KB 要经历约 13 次扩容 + 累计 40 KB 拷贝。
+    // 起始 16 KB 之后最多再扩一次；分配失败就退回默认行为（不影响正确性）。
+    var out: std.Io.Writer.Allocating = std.Io.Writer.Allocating.initCapacity(arena, 16 * 1024) catch
+        std.Io.Writer.Allocating.init(arena);
     defer out.deinit();
     var layout: ?[]const u8 = null;
     try renderNodes(rc, template.nodes, null, &out.writer, &layout);

@@ -319,15 +319,27 @@ pub fn escapeHtmlAlloc(allocator: std.mem.Allocator, text: []const u8) ![]const 
 }
 
 /// 写入 HTML 转义文本。
+///
+/// ★ 2026-12-09 性能：旧实现是 `for (text) |c| writer.writeByte(c)` —— **逐字节**走一次 writer
+/// 调用，后台列表页 22 KB 输出 ≈ 22000 次调用，实测占模板渲染的大头。
+/// 现在用 `indexOfAny`（SIMD）找出需要转义的字符，**整段 `writeAll`**：
+/// 普通文本只调一次，转义字符才分段（一页通常几十次）。语义逐字节相同。
 pub fn writeEscapedHtml(writer: *std.Io.Writer, text: []const u8) !void {
-    for (text) |c| switch (c) {
-        '&' => try writer.writeAll("&amp;"),
-        '<' => try writer.writeAll("&lt;"),
-        '>' => try writer.writeAll("&gt;"),
-        '"' => try writer.writeAll("&quot;"),
-        '\'' => try writer.writeAll("&#39;"),
-        else => try writer.writeByte(c),
-    };
+    const specials = "&<>\"'";
+    var rest = text;
+    while (std.mem.indexOfAny(u8, rest, specials)) |index| {
+        if (index > 0) try writer.writeAll(rest[0..index]);
+        try writer.writeAll(switch (rest[index]) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\'' => "&#39;",
+            else => unreachable,
+        });
+        rest = rest[index + 1 ..];
+    }
+    if (rest.len > 0) try writer.writeAll(rest);
 }
 
 fn writeJson(value: Value, writer: *std.Io.Writer) !void {
