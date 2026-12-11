@@ -45,6 +45,7 @@ pub fn Hot(comptime T: type) type {
 
         /// 业务侧钩子（`ctx` 由调用方保管，回调在热加载线程 / 请求线程内同步调用）。
         pub const Hooks = struct {
+            /// **解析 / 释放**钩子的上下文（必须与 `on_change_ctx` 分开）
             ctx: ?*anyopaque = null,
             /// 解析配置；返回的 `*T` 由 `destroy` 释放。**失败必须返回 error 而不是 panic**。
             parse: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, text: []const u8) anyerror!*T,
@@ -52,6 +53,13 @@ pub fn Hot(comptime T: type) type {
             destroy: *const fn (ctx: ?*anyopaque, allocator: std.mem.Allocator, value: *T) void,
             /// 切换**之前**调用（先应用新值、再让新指针生效，避免片刻不一致）。
             on_change: ?*const fn (ctx: ?*anyopaque, value: *const T) void = null,
+            /// 变更回调**自己的**上下文。
+            ///
+            /// ★ 2026-12-11 修：早期 `watchChanges` 直接覆盖 `hooks.ctx`，于是注册变更回调后，
+            /// 下一轮热加载把「业务对象」当成解析钩子的 ctx 强转 → 实测 defaults 全变垃圾长度，
+            /// 日志报「配置解析失败（保持当前配置）：OutOfMemory」，表现为**改任何配置都不生效**
+            /// （HaiLinXCom / YuanJianBangCom / Pek.ZTools 三个项目同样受影响）。
+            on_change_ctx: ?*anyopaque = null,
         };
 
         pub const Options = struct {
@@ -129,8 +137,11 @@ pub fn Hot(comptime T: type) type {
         }
 
         /// 注册（或替换）变更回调。
+        ///
+        /// `ctx` 是**变更回调自己的**上下文，存在 `on_change_ctx` 里，
+        /// 不会碰解析钩子的 `hooks.ctx`（见 `Hooks.on_change_ctx` 的事故说明）。
         pub fn watchChanges(self: *Self, ctx: ?*anyopaque, func: *const fn (ctx: ?*anyopaque, value: *const T) void) void {
-            self.hooks.ctx = ctx;
+            self.hooks.on_change_ctx = ctx;
             self.hooks.on_change = func;
         }
 
@@ -169,7 +180,7 @@ pub fn Hot(comptime T: type) type {
             };
 
             // 先应用（区域切换等副作用），再切换指针：避免片刻「链接指向新值、路由还是旧值」。
-            if (self.hooks.on_change) |func| func(self.hooks.ctx, next_value);
+            if (self.hooks.on_change) |func| func(self.hooks.on_change_ctx, next_value);
             self.current.store(next_value, .release);
             Logger.info("{s} 配置已热加载：{s}", .{ self.log_tag, self.path });
             self.sweepRetired();
@@ -198,7 +209,7 @@ pub fn Hot(comptime T: type) type {
                 .value = next_value,
                 .created_at = DateTime.nowUnix(),
             });
-            if (self.hooks.on_change) |func| func(self.hooks.ctx, next_value);
+            if (self.hooks.on_change) |func| func(self.hooks.on_change_ctx, next_value);
             self.current.store(next_value, .release);
             self.next_check_at.store(0, .monotonic);
             self.sweepRetired();
@@ -272,6 +283,17 @@ fn testDestroy(_: ?*anyopaque, _: std.mem.Allocator, value: *TestSettings) void 
     value.arena.deinit();
 }
 
+/// 解析钩子的上下文（用于断言：注册变更回调不得把它换掉）
+const ParseCtx = struct { seen: ?*anyopaque = null };
+
+fn recordingParse(ctx: ?*anyopaque, allocator: std.mem.Allocator, text: []const u8) anyerror!*TestSettings {
+    if (ctx) |raw| {
+        const probe: *ParseCtx = @ptrCast(@alignCast(raw));
+        probe.seen = raw;
+    }
+    return testParse(null, allocator, text);
+}
+
 fn testOnChange(ctx: ?*anyopaque, value: *const TestSettings) void {
     const counter: *usize = @ptrCast(@alignCast(ctx orelse return));
     counter.* = value.name.len;
@@ -289,6 +311,7 @@ test "zzig.config.hot：只改文件才切换，解析失败保留旧配置" {
     defer a.free(config_path);
 
     var changed_len: usize = 0;
+    var parse_ctx = ParseCtx{};
     const HotTest = Hot(TestSettings);
     const hot = try HotTest.init(.{
         .allocator = a,
@@ -296,9 +319,14 @@ test "zzig.config.hot：只改文件才切换，解析失败保留旧配置" {
         .path = config_path,
         .template = "Name = first\n",
         .retry_seconds = 0,
-        .hooks = .{ .ctx = &changed_len, .parse = testParse, .destroy = testDestroy, .on_change = testOnChange },
+        .hooks = .{ .ctx = &parse_ctx, .parse = recordingParse, .destroy = testDestroy },
     });
     defer hot.deinit();
+
+    // ★ 回归（2026-12-11）：注册变更回调**不得**覆盖解析钩子的 ctx。
+    // 早期 `watchChanges` 写的是 `hooks.ctx`，导致下一次热加载把业务对象当 HookCtx 强转，
+    // 实测报「配置解析失败（保持当前配置）：OutOfMemory」（改任何配置都不生效）。
+    hot.watchChanges(&changed_len, testOnChange);
 
     // 首次解析**不触发** on_change（回调只在「真的变了」时来），当前值立即可读。
     try std.testing.expectEqualStrings("first", hot.settings().name);
@@ -313,6 +341,8 @@ test "zzig.config.hot：只改文件才切换，解析失败保留旧配置" {
     _ = hot.maybeReload();
     try std.testing.expectEqualStrings("second", hot.settings().name);
     try std.testing.expectEqual(@as(usize, 6), changed_len);
+    // 解析钩子每轮拿到的都必须是自己那份 ctx（没被 watchChanges 换掉）
+    try std.testing.expect(parse_ctx.seen == @as(?*anyopaque, &parse_ctx));
 
     // 改坏：保留上一次成功解析的配置
     try fsio.writeFile(io, config_path, "Name = BAD\n");

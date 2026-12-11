@@ -370,6 +370,42 @@ fn writeJson(value: Value, writer: *std.Io.Writer) !void {
     }
 }
 
+/// 把值序列化成 JSON 文本（结果分配在 `allocator` 上）。
+///
+/// 与 `Response.json(...)` 的分工：那是「已经把 JSON 文本拼好」的返回，这里是
+/// 「先用 `ObjectBuilder` 拼结构、再一次性转成文本」——调外部 API（如 OpenAI 兼容接口）
+/// 时必须先把请求体变成字符串，所以补这个公开入口。
+///
+/// 输出与 `writeJson` 逐字节一致：紧凑、无缩进、字符串按 JSON 规则转义。
+pub fn stringifyAlloc(allocator: std.mem.Allocator, value: Value) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeJson(value, &out.writer);
+    return out.toOwnedSlice();
+}
+
+test "value.stringifyAlloc：对象/数组/转义" {
+    // 用 arena 承接 `ObjectBuilder` 复制进去的字段名/字符串（testing.allocator 会逐笔查泄漏）
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var builder = ObjectBuilder.init(arena);
+    try builder.str("model", "deepseek-chat");
+    try builder.int("n", 2);
+    try builder.boolean("stream", false);
+    var items: std.ArrayList(Value) = .empty;
+    try items.append(arena, .{ .string = "a\"b" });
+    try items.append(arena, .null);
+    try builder.list("items", items.items);
+
+    const text = try stringifyAlloc(arena, builder.finish());
+    try std.testing.expectEqualStrings(
+        "{\"model\":\"deepseek-chat\",\"n\":2,\"stream\":false,\"items\":[\"a\\\"b\",null]}",
+        text,
+    );
+}
+
 /// 写入 JSON 字符串（含转义）。
 pub fn writeJsonString(writer: *std.Io.Writer, text: []const u8) !void {
     try writer.writeByte('"');
