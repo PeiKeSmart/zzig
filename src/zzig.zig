@@ -9,6 +9,9 @@ pub const Strings = @import("string/strings.zig");
 /// 结构化日志处理（支持多级别、时间戳、跨平台）
 pub const Logger = @import("logs/logger.zig");
 
+/// 带固定前缀的日志门面：`zzig.log_tag.Tagged("[name]")` → `log.info(...)`（前缀编译期拼好）
+pub const log_tag = @import("logs/tag.zig");
+
 /// 异步日志处理（高性能、无阻塞、适用于高并发场景）
 pub const AsyncLogger = @import("logs/async_logger.zig");
 

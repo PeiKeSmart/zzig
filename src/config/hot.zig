@@ -72,6 +72,11 @@ pub fn Hot(comptime T: type) type {
             hooks: Hooks,
             retry_seconds: i64 = DEFAULT_RETRY_SECONDS,
             retention_seconds: i64 = DEFAULT_RETENTION_SECONDS,
+            /// 配置文件体积上限（字节，0 = 不限制）。运行配置正常只有几 KB；
+            /// 超过它多半是「被重复追加 / 写进了二进制」—— 直接拒绝解析并保留旧配置，
+            /// 不把一份垃圾交给解析器一路分配到 OOM（2026-12-09 线上只看到 OutOfMemory，没有任何上下文）。
+            /// 注：这是**语义上限**（告警/拒绝解析阈值），不是读取上限；`FileText` 自身仍有 4 MB 硬顶。
+            max_bytes: usize = 256 * 1024,
             /// 日志前缀（如 `[hailinxcom]`），便于多实例日志区分
             log_tag: []const u8 = "[config]",
         };
@@ -86,12 +91,45 @@ pub fn Hot(comptime T: type) type {
         hooks: Hooks,
         retry_seconds: i64,
         retention_seconds: i64,
+        max_bytes: usize,
         log_tag: []const u8,
         mutex: std.Io.Mutex = .init,
         versions: std.ArrayList(Version) = .empty,
         /// 当前生效版本（原子切换；旧版本在 `retention_seconds` 内保留）
         current: std.atomic.Value(*T),
         next_check_at: std.atomic.Value(i64) = .init(0),
+
+        /// 统一解析入口：体积上限 + 失败上下文（体积 / 首行 / 错误名）。
+        ///
+        /// 失败一律返回 error（调用方保留旧配置），**日志在这里打一次**，业务侧不再重复。
+        /// 为什么是自由函数：`init` 时 `self` 还没构造完，不能用方法。
+        fn parseChecked(
+            hooks: Hooks,
+            allocator: std.mem.Allocator,
+            log_tag: []const u8,
+            path: []const u8,
+            max_bytes: usize,
+            source_text: []const u8,
+        ) anyerror!*T {
+            if (max_bytes > 0 and source_text.len > max_bytes) {
+                Logger.err(
+                    "{s} 配置文件异常膨胀（{d} 字节 > 上限 {d}）：{s}；已保留当前配置，请检查是否被重复追加",
+                    .{ log_tag, source_text.len, max_bytes, path },
+                );
+                return error.ConfigTooLarge;
+            }
+            return hooks.parse(hooks.ctx, allocator, source_text) catch |err| {
+                const first_line = blk: {
+                    const end = std.mem.indexOfScalar(u8, source_text, '\n') orelse source_text.len;
+                    break :blk source_text[0..@min(end, 120)];
+                };
+                Logger.err(
+                    "{s} 配置解析失败：{s}（{d} 字节，首行「{s}」，{s}）；保持当前配置",
+                    .{ log_tag, path, source_text.len, first_line, @errorName(err) },
+                );
+                return err;
+            };
+        }
 
         /// 打开（缺失时按 `template` 生成）并解析当前配置。
         pub fn init(opts: Options) !*Self {
@@ -105,7 +143,7 @@ pub fn Hot(comptime T: type) type {
             var file = try FileText.open(opts.io, allocator, path, opts.template, .{ .create_on_missing = true });
             errdefer file.deinit();
 
-            const initial = try opts.hooks.parse(opts.hooks.ctx, allocator, file.current());
+            const initial = try parseChecked(opts.hooks, allocator, opts.log_tag, path, opts.max_bytes, file.current());
             errdefer opts.hooks.destroy(opts.hooks.ctx, allocator, initial);
 
             self.* = .{
@@ -116,6 +154,7 @@ pub fn Hot(comptime T: type) type {
                 .hooks = opts.hooks,
                 .retry_seconds = opts.retry_seconds,
                 .retention_seconds = opts.retention_seconds,
+                .max_bytes = opts.max_bytes,
                 .log_tag = opts.log_tag,
                 .current = .init(initial),
             };
@@ -160,15 +199,16 @@ pub fn Hot(comptime T: type) type {
             defer self.mutex.unlock(self.io);
 
             const changed = self.file.reloadIfChanged(.{}) catch |err| {
-                Logger.err("{s} 配置检查失败（继续使用当前配置）：{s}（{s}）", .{ self.log_tag, self.path, @errorName(err) });
+                if (err == error.FileTooBig) {
+                    Logger.err("{s} 配置文件超过读取上限（{d} 字节）：{s}；继续使用当前配置，请检查是否被重复追加", .{ self.log_tag, self.max_bytes, self.path });
+                } else {
+                    Logger.err("{s} 配置检查失败（继续使用当前配置）：{s}（{s}）", .{ self.log_tag, self.path, @errorName(err) });
+                }
                 return false;
             };
             if (!changed) return false;
 
-            const next_value = self.hooks.parse(self.hooks.ctx, self.allocator, self.file.current()) catch |err| {
-                Logger.err("{s} 配置解析失败（保持当前配置）：{s}（{s}）", .{ self.log_tag, self.path, @errorName(err) });
-                return false;
-            };
+            const next_value = parseChecked(self.hooks, self.allocator, self.log_tag, self.path, self.max_bytes, self.file.current()) catch return false;
 
             self.versions.append(self.allocator, .{
                 .value = next_value,
@@ -202,7 +242,7 @@ pub fn Hot(comptime T: type) type {
             defer self.mutex.unlock(self.io);
 
             try self.file.save(new_text);
-            const next_value = try self.hooks.parse(self.hooks.ctx, self.allocator, self.file.current());
+            const next_value = try parseChecked(self.hooks, self.allocator, self.log_tag, self.path, self.max_bytes, self.file.current());
             errdefer self.hooks.destroy(self.hooks.ctx, self.allocator, next_value);
 
             try self.versions.append(self.allocator, .{
@@ -348,4 +388,40 @@ test "zzig.config.hot：只改文件才切换，解析失败保留旧配置" {
     try fsio.writeFile(io, config_path, "Name = BAD\n");
     _ = hot.maybeReload();
     try std.testing.expectEqualStrings("second", hot.settings().name);
+}
+
+test "zzig.config.hot：配置超过 max_bytes 时报错并保留旧配置（不交给解析器）" {
+    // 2026-12-09 线上实测：文件被写坏（重复追加）后，日志只有
+    // 「配置解析失败（保持当前配置）：…（OutOfMemory）」，没有任何体积信息。
+    // 现在 `max_bytes` 同时限制 FileText 读取与解析入口，超限直接报 ConfigTooLarge/FileTooBig。
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+
+    const config_path = try std.fmt.allocPrint(a, "{s}/big.toml", .{path});
+    defer a.free(config_path);
+
+    const HotTest = Hot(TestSettings);
+    const hot = try HotTest.init(.{
+        .allocator = a,
+        .io = io,
+        .path = config_path,
+        .template = "Name = first\n",
+        .retry_seconds = 0,
+        .max_bytes = 1024,
+        .hooks = .{ .parse = testParse, .destroy = testDestroy },
+    });
+    defer hot.deinit();
+    try std.testing.expectEqualStrings("first", hot.settings().name);
+
+    const blob = try a.alloc(u8, 4096);
+    defer a.free(blob);
+    @memset(blob, '#');
+    try fsio.writeFile(io, config_path, blob);
+
+    try std.testing.expect(!hot.maybeReload());
+    try std.testing.expectEqualStrings("first", hot.settings().name);
 }
