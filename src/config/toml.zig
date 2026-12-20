@@ -78,6 +78,112 @@ pub fn decode(comptime T: type, allocator: std.mem.Allocator, table: *Table) !T 
     return decodeValue(T, allocator, .{ .table = table });
 }
 
+/// 把 TOML 表**解码进已有的结构体值**（写成 `*T`：**就地只写可解码字段**，缺键保留原值）。
+///
+/// 与 [`decode`] 的差别（为什么还需要它 —— 对齐 `DH.RustBase` 的 serde 派生思路）：
+/// - **key 映射**：`decode` 要求字段名与 TOML 键逐字一致；配置里键是 PascalCase（`AdminArea`），
+///   Zig 字段是 snake_case（`admin_area`）→ 这里用 [`keyMatches`] 归一化（去 `_`、忽略大小写）匹配；
+/// - **以 `dst` 现值为默认**：配置里删掉一行不会把字段变成空/0（热加载传「上一版的值」就得到
+///   「缺键回退到上一版」的语义）；[`decode`] 用 `.{}` 初始化，缺键只能用结构体的静态默认值；
+/// - **字符串复制进 `allocator`**：结果不依赖配置文本的存活期；
+/// - **不可解码的字段不动**（如运行期的 `arena: ArenaAllocator`）；
+/// - 未知键忽略（配置里可能有别的模块/注释用的键）。
+///
+/// ★ 为何是 `*T` 而不是返回值：若结构体里带 `ArenaAllocator` 这种「分配期间 state 会变」的字段，
+/// 值返回再整句赋值会把字段覆盖成分配前的旧拷贝（拿不到新 buffer → 释放时泄漏，
+/// 2026-12-20 本项目实测 14 个 leak）。就地写字段则根本不碰那个字段。
+///
+/// 支持的类型：`bool` / `int` / `[]const u8` / 枚举（按名字、忽略大小写）。
+/// 以后加配置项：**结构体加一个字段就行**，不用再写逐项解析。
+pub fn decodeInto(comptime T: type, a: std.mem.Allocator, table: *const Table, dst: *T) !void {
+    const info = @typeInfo(T).@"struct";
+    inline for (info.field_names, info.field_types) |name, FT| {
+        if (comptime isDecodable(FT)) {
+            if (findFieldValue(table, name)) |raw| {
+                @field(dst.*, name) = try decodeFieldValue(FT, a, raw);
+            }
+        }
+    }
+}
+
+/// 把 `src` 里与 `Dest` 同名同型的字段复制进 `dst`（**就地写字段**，字符串复制到 `a`）。
+///
+/// 用途：`Defaults` → `Settings` 这类「同形结构之间的搬运」，免得每加一个字段就多加一行
+/// `try arena.dupe(u8, defaults.xxx)`。非同名字段 / 不可解码字段（如 `arena`）**不动**。
+pub fn copyInto(comptime Dest: type, a: std.mem.Allocator, dst: *Dest, src: anytype) !void {
+    const Src = @TypeOf(src);
+    const info = @typeInfo(Dest).@"struct";
+    inline for (info.field_names, info.field_types) |name, FT| {
+        if (comptime isDecodable(FT)) {
+            if (@hasField(Src, name)) {
+                const sf = @field(src, name);
+                if (comptime @TypeOf(sf) == FT) {
+                    switch (@typeInfo(FT)) {
+                        .pointer => @field(dst.*, name) = try a.dupe(u8, sf),
+                        else => @field(dst.*, name) = sf,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 字段名与 TOML 键是否指同一个选项（归一化：去掉 `_`、忽略大小写）。
+///
+/// `admin_area` ↔ `AdminArea`、`db_connection` ↔ `DbConnection` 都算命中。
+fn keyMatches(table_key: []const u8, field_name: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < table_key.len and table_key[i] == '_') i += 1;
+        while (j < field_name.len and field_name[j] == '_') j += 1;
+        if (i >= table_key.len or j >= field_name.len) break;
+        if (std.ascii.toLower(table_key[i]) != std.ascii.toLower(field_name[j])) return false;
+        i += 1;
+        j += 1;
+    }
+    while (i < table_key.len and table_key[i] == '_') i += 1;
+    while (j < field_name.len and field_name[j] == '_') j += 1;
+    return i >= table_key.len and j >= field_name.len;
+}
+
+fn findFieldValue(table: *const Table, field_name: []const u8) ?Value {
+    if (table.get(field_name)) |v| return v; // 精确命中（快路径）
+    var it = table.iterator();
+    while (it.next()) |entry| {
+        if (keyMatches(entry.key_ptr.*, field_name)) return entry.value_ptr.*;
+    }
+    return null;
+}
+
+fn isDecodable(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .bool, .int, .@"enum" => true,
+        .pointer => |p| p.size == .slice and p.child == u8,
+        else => false,
+    };
+}
+
+fn decodeFieldValue(comptime FT: type, a: std.mem.Allocator, v: Value) !FT {
+    return switch (@typeInfo(FT)) {
+        .bool => if (v == .boolean) v.boolean else error.InvalidToml,
+        .int => if (v == .integer) @intCast(v.integer) else error.InvalidToml,
+        .pointer => |p| blk: {
+            if (p.size != .slice or p.child != u8) @compileError("decodeInto：只支持 []const u8 切片字段");
+            if (v != .string) return error.InvalidToml;
+            break :blk try a.dupe(u8, v.string);
+        },
+        .@"enum" => |e| blk: {
+            if (v != .string) return error.InvalidToml;
+            inline for (e.fields) |ef| {
+                if (std.ascii.eqlIgnoreCase(ef.name, v.string)) break :blk @fromBackingInt(@intCast(ef.value));
+            }
+            return error.InvalidToml;
+        },
+        else => @compileError("decodeInto：不支持的类型 " ++ @typeName(FT)),
+    };
+}
+
 fn decodeValue(comptime T: type, a: std.mem.Allocator, v: Value) !T {
     return switch (@typeInfo(T)) {
         .bool => v.boolean,
@@ -408,4 +514,54 @@ test "toml: 点号键与非法输入" {
 
     try testing.expectError(error.InvalidToml, parse(a, "x = "));
     try testing.expectError(error.InvalidToml, parse(a, "x = \"unterminated"));
+}
+
+test "toml.decodeInto：snake_case 字段 ↔ PascalCase 键（缺键保留 base、类型不符报错）" {
+    const Settings = struct {
+        arena: std.heap.ArenaAllocator,
+        admin_area: []const u8 = "",
+        site_name: []const u8 = "",
+        jwt_expire_minutes: i64 = 0,
+        enabled: bool = false,
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const root = try parse(a, "AdminArea = \"Pnl8x\"\nSiteName = \"示例\"\n");
+    var out: Settings = .{ .arena = std.heap.ArenaAllocator.init(a), .jwt_expire_minutes = 720 };
+    try decodeInto(Settings, a, root, &out);
+
+    try testing.expectEqualStrings("Pnl8x", out.admin_area);
+    try testing.expectEqualStrings("示例", out.site_name);
+    // 缺键保留原值（不是清零）
+    try testing.expectEqual(@as(i64, 720), out.jwt_expire_minutes);
+    try testing.expect(!out.enabled);
+
+    // 归一化匹配：`adminarea`（任意大小写 / 下划线差异）也认
+    const root3 = try parse(a, "adminarea = \"biz\"\n");
+    var out3: Settings = .{ .arena = std.heap.ArenaAllocator.init(a) };
+    try decodeInto(Settings, a, root3, &out3);
+    try testing.expectEqualStrings("biz", out3.admin_area);
+
+    // 类型不符直接报错（不静默吞掉、不写坏字段）
+    const bad = try parse(a, "jwt_expire_minutes = \"x\"\n");
+    var out4: Settings = .{ .arena = std.heap.ArenaAllocator.init(a) };
+    try testing.expectError(error.InvalidToml, decodeInto(Settings, a, bad, &out4));
+}
+
+test "toml.copyInto：同形结构搬运（字符串复制、非同名字段保留原值）" {
+    const Src = struct { site_name: []const u8, count: i64 };
+    const Dest = struct { site_name: []const u8 = "", count: i64 = 0, other: []const u8 = "keep" };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var out: Dest = .{};
+    try copyInto(Dest, a, &out, Src{ .site_name = "站", .count = 7 });
+    try testing.expectEqualStrings("站", out.site_name);
+    try testing.expectEqual(@as(i64, 7), out.count);
+    try testing.expectEqualStrings("keep", out.other);
 }
