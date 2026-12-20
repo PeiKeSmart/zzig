@@ -215,7 +215,7 @@ pub const App = struct {
         response: Response,
     ) !Response {
         // 流式文件（大静态资源）与 HEAD（只声明长度）不参与压缩
-        if (response.file != null or response.content_length != null) return response;
+        if (response.file != null or response.content_length != null or response.stream != null) return response;
         // 空正文（302/204 等）既无压缩价值，也不该被加上 Vary
         if (response.body.len == 0) return response;
         if (!isCompressibleType(response.content_type)) return response;
@@ -325,6 +325,7 @@ pub const App = struct {
                 .length = file_body.length,
             } else null,
             .content_length = response.content_length,
+            .stream = response.stream,
         };
     }
 

@@ -21,6 +21,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const head_parser = @import("head_parser.zig");
 const body_reader = @import("body_reader.zig");
+const http_stream_mod = @import("stream.zig");
 const compat = @import("../compat.zig");
 const fsio = @import("../file/fsio.zig");
 const socket_timeout = @import("../net/socket_timeout.zig");
@@ -482,6 +483,8 @@ pub const Reply = struct {
     file: ?FileBody = null,
     /// 无正文但需声明长度（典型：`HEAD`）；`null` = 由 `body` 长度决定
     content_length: ?u64 = null,
+    /// 非空时忽略 `body`/`file`，以 HTTP/1.1 chunked 流式发送（SSE 等长连接）
+    stream: ?http_stream_mod.Body = null,
 };
 
 /// 文件响应体（大文件用；避免整个读进内存）。
@@ -1149,6 +1152,22 @@ pub const Server = struct {
             return false;
         };
 
+        // 流式回调响应（SSE 等）：以 chunked 逐段写出，连接在回调返回后关闭
+        if (reply.stream) |body_stream| {
+            try self.writeStreamHead(sw, reply, self.headerOptions(false));
+            if (method == .HEAD) return false;
+            var impl = StreamSinkImpl{ .sw = sw };
+            var sink = http_stream_mod.Sink{ .ctx = @ptrCast(&impl), .writeFn = streamWrite };
+            body_stream.write(body_stream.ctx, &sink) catch |e| {
+                if (!isStreamDisconnect(e)) {
+                    logger.warn("[zzig.http] 流式响应 {s} 失败：{s}", .{ path, @errorName(e) });
+                }
+            };
+            sw.interface.writeAll("0\r\n\r\n") catch {};
+            sw.interface.flush() catch {};
+            return false;
+        }
+
         // 文件响应：流式发送（大文件不整读进内存）
         if (reply.file) |file_body| {
             defer file_body.file.close(self.io);
@@ -1191,6 +1210,39 @@ pub const Server = struct {
             try self.writeReply(sw, reply, null, self.headerOptions(keep), false);
         }
         return keep;
+    }
+
+    /// 流式响应的响应头（chunked，无 content-length；强制短连接）。
+    fn writeStreamHead(self: *Server, sw: *std.Io.net.Stream.Writer, reply: Reply, opts: HeaderOptions) !void {
+        _ = self;
+        try sw.interface.writeAll("HTTP/1.1 ");
+        try sw.interface.print("{d} {s}\r\n", .{
+            @backingInt(reply.status),
+            reply.status.phrase() orelse "OK",
+        });
+        try sw.interface.writeAll("content-type: ");
+        try sw.interface.writeAll(reply.content_type);
+        try sw.interface.writeAll("\r\n");
+        if (opts.security_headers) {
+            try sw.interface.writeAll("x-content-type-options: nosniff\r\n" ++
+                "x-frame-options: SAMEORIGIN\r\n" ++
+                "referrer-policy: no-referrer\r\n" ++
+                "permissions-policy: geolocation=(), microphone=(), camera=(), payment=(), usb=()\r\n");
+        }
+        for (reply.headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header.name, "content-type")) continue;
+            if (std.ascii.eqlIgnoreCase(header.name, "connection")) continue;
+            if (std.ascii.eqlIgnoreCase(header.name, "keep-alive")) continue;
+            if (std.ascii.eqlIgnoreCase(header.name, "content-length")) continue;
+            if (std.ascii.eqlIgnoreCase(header.name, "transfer-encoding")) continue;
+            if (opts.security_headers and isSecurityHeader(header.name)) continue;
+            try sw.interface.writeAll(header.name);
+            try sw.interface.writeAll(": ");
+            try sw.interface.writeAll(header.value);
+            try sw.interface.writeAll("\r\n");
+        }
+        try sw.interface.writeAll("transfer-encoding: chunked\r\nconnection: close\r\n\r\n");
+        try sw.interface.flush();
     }
 
     /// 写响应头：**先在栈上小缓冲里拼好整块，再一次 writeAll**。
@@ -1282,6 +1334,28 @@ pub const Server = struct {
         return body;
     }
 };
+
+const StreamSinkImpl = struct {
+    sw: *std.Io.net.Stream.Writer,
+};
+
+fn streamWrite(ctx: *anyopaque, bytes: []const u8) anyerror!void {
+    const impl: *StreamSinkImpl = @ptrCast(@alignCast(ctx));
+    if (bytes.len == 0) return;
+    var hdr: [24]u8 = undefined;
+    const h = std.fmt.bufPrint(&hdr, "{x}\r\n", .{bytes.len}) catch return error.Protocol;
+    try impl.sw.interface.writeAll(h);
+    try impl.sw.interface.writeAll(bytes);
+    try impl.sw.interface.writeAll("\r\n");
+    try impl.sw.interface.flush();
+}
+
+fn isStreamDisconnect(e: anyerror) bool {
+    return switch (e) {
+        error.BrokenPipe, error.ConnectionResetByPeer, error.ConnectionClosed, error.EndOfStream, error.HttpConnectionClosing => true,
+        else => false,
+    };
+}
 
 /// 连接级读缓冲（跨请求复用）。支持管线化：一次 `read` 可能带回多个请求，
 /// 消费掉当前请求后把剩余字节前移，不做额外分配。

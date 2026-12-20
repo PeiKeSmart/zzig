@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const value = @import("value.zig");
+const stream = @import("stream.zig");
 const ascii = @import("../text/ascii.zig");
 
 /// 视图/动作通用值（复用 [`value.Value`]）。
@@ -68,6 +69,8 @@ pub const Response = struct {
     file: ?FileBody = null,
     /// 无正文但需声明长度（典型：`HEAD`）；`null` = 由 `body` 长度决定
     content_length: ?u64 = null,
+    /// 非空时忽略 `body`/`file`，由服务端以 HTTP/1.1 chunked 流式发送（SSE 等）
+    stream: ?stream.Body = null,
 
     /// JSON 响应（200）。
     pub fn json(body: []const u8) Response {
@@ -92,6 +95,11 @@ pub const Response = struct {
     /// 任意类型的响应（自定义 `Content-Type`）。
     pub fn bytes(status: std.http.Status, content_type: []const u8, body: []const u8) Response {
         return .{ .status = status, .content_type = content_type, .body = body };
+    }
+
+    /// 流式响应（SSE 等长连接；由服务端用 chunked 逐段写出）。
+    pub fn streaming(content_type: []const u8, headers: []const std.http.Header, body: stream.Body) Response {
+        return .{ .content_type = content_type, .headers = headers, .stream = body };
     }
 
     /// 404。

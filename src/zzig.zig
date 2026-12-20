@@ -34,6 +34,8 @@ pub const HttpEnhanced = @import("http/enhanced.zig");
 
 /// 极简 HTTP/1.1 服务端（监听+线程+上限；鉴权/限流在业务层）
 pub const http_server = @import("http/server.zig");
+/// HTTP 流式响应契约（SSE 等 chunked 长连接）
+pub const http_stream = @import("http/stream.zig");
 
 /// Web 应用栈（对齐 ASP.NET Core / DH.RustBase 的 MVC 约定）
 ///
