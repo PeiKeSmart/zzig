@@ -74,8 +74,35 @@ pub fn writeFileAtomic(io: std.Io, allocator: std.mem.Allocator, path: []const u
     try replaceFile(io, tmp, path);
 }
 
+/// 递归建目录（等价 `Dir.createDirPath`，但**不依赖 statx**）。
+///
+/// ★ 为什么不用 `std.Io.Dir.createDirPath`：
+///   Zig 0.17 的 `createDirPath` 在遇到 `PathAlreadyExists` 时会调用 `filePathKind`
+///   判断是不是目录；Linux 上该判断走 `statx`。内核 < 4.11（CentOS 7 / 3.10 等）
+///   没有 `statx` → `ENOSYS` → Zig 映射成 `error.Unexpected`，表现为
+///   「加载日志配置 Config/logger.toml 失败（Unexpected）」「加载配置失败（...）：Unexpected」。
+///   这里在已存在时改用 `openDir`（openat + O_DIRECTORY，老内核也有）验证是目录，语义不变。
 pub fn makePath(io: std.Io, path: []const u8) !void {
-    try cwd().createDirPath(io, path);
+    const dir = cwd();
+    var it = std.fs.path.componentIterator(path);
+    var component = it.last() orelse return error.BadPathName;
+    while (true) {
+        dir.createDir(io, component.path, .default_dir) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                var d = dir.openDir(io, component.path, .{}) catch |open_err| switch (open_err) {
+                    error.NotDir => return error.NotDir,
+                    else => return open_err,
+                };
+                d.close(io);
+            },
+            error.FileNotFound => {
+                component = it.previous() orelse return err;
+                continue;
+            },
+            else => return err,
+        };
+        component = it.next() orelse return;
+    }
 }
 
 pub fn ensureParent(io: std.Io, path: []const u8) !void {
@@ -148,4 +175,25 @@ test "fsio.readFileAlloc：st_size 为 0 的伪文件也要读到内容（Linux 
     try writeFile(std.testing.io, empty_abs, "");
     const empty = try readFileAlloc(std.testing.io, allocator, empty_abs, 1024);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "fsio.makePath：目录已存在/普通文件占位都不走 statx" {
+    // 旧内核（CentOS 7 / 3.10）没有 statx；std 的 createDirPath 在目录已存在时
+    // 会调 filePathKind(statx) → ENOSYS → error.Unexpected。这里覆盖两条路径：
+    // 重复创建已存在目录必须成功；路径被普通文件占用必须报 NotDir。
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(base);
+    const nested = try std.fs.path.join(std.testing.allocator, &.{ base, "a", "b" });
+    defer std.testing.allocator.free(nested);
+
+    try makePath(std.testing.io, nested);
+    try makePath(std.testing.io, nested); // 已存在：PathAlreadyExists → openDir 验证
+    try std.testing.expect(exists(std.testing.io, nested));
+
+    const occupied = try std.fs.path.join(std.testing.allocator, &.{ base, "a", "file" });
+    defer std.testing.allocator.free(occupied);
+    try writeFile(std.testing.io, occupied, "x");
+    try std.testing.expectError(error.NotDir, makePath(std.testing.io, occupied));
 }

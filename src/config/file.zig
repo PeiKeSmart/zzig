@@ -54,14 +54,26 @@ pub const FileText = struct {
         };
         errdefer self.notes.deinit(gpa);
 
-        if (getStamp(io, path)) |st| {
-            self.stamp = st;
-            self.text = fsio.readFileAlloc(io, gpa, path, opts.max_bytes) catch |e| blk: {
-                const note = try std.fmt.allocPrint(gpa, "读取配置失败（已用模板内容）：{s}（{s}）", .{ path, @errorName(e) });
+        // ★ 先读内容，不先靠 stat 判断存在：Linux < 4.11（CentOS 7 / 3.10）没有 statx，
+        //   getStamp 会拿到 error.Unexpected → 返回 null；旧逻辑会误判「文件不存在」，
+        //   把已有配置用模板覆盖。这里读到内容就以内容为准（与 selfheal 的口径一致）。
+        var need_create = false;
+        if (fsio.readFileAlloc(io, gpa, path, opts.max_bytes)) |existing| {
+            self.text = existing;
+            self.stamp = getStamp(io, path);
+        } else |read_err| {
+            if (read_err == error.IsDir) return error.IsDir;
+            self.stamp = getStamp(io, path);
+            if (read_err == error.FileNotFound and self.stamp == null) {
+                if (!opts.create_on_missing) return error.FileNotFound;
+                need_create = true;
+            } else {
+                const note = try std.fmt.allocPrint(gpa, "读取配置失败（已用模板内容）：{s}（{s}）", .{ path, @errorName(read_err) });
                 try self.notes.append(gpa, note);
-                break :blk try gpa.dupe(u8, template);
-            };
-        } else if (opts.create_on_missing) {
+                self.text = try gpa.dupe(u8, template);
+            }
+        }
+        if (need_create) {
             // 父目录可能还不存在（首次运行 `Config/` 尚未创建）：先建目录再原子写，
             // 否则 Windows 上 createFile 直接报 FileNotFound，配置生成功能形同虚设。
             if (std.fs.path.dirname(path)) |dir| {
@@ -72,8 +84,6 @@ pub const FileText = struct {
             self.stamp = getStamp(io, path);
             const note = try std.fmt.allocPrint(gpa, "已生成默认配置：{s}", .{path});
             try self.notes.append(gpa, note);
-        } else {
-            return error.FileNotFound;
         }
         return self;
     }
@@ -94,13 +104,25 @@ pub const FileText = struct {
     /// 解析失败由调用方决定是否保留旧配置（本函数不关心解析）。
     pub fn reloadIfChanged(self: *FileText, opts: Options) !bool {
         const now = getStamp(self.io, self.path) orelse {
-            // 文件被删除：继续用内存中的文本，只记录一次
-            if (self.stamp != null) {
-                self.stamp = null;
-                const note = try std.fmt.allocPrint(self.gpa, "配置文件被删除（继续使用内存中的配置）：{s}", .{self.path});
-                try self.notes.append(self.gpa, note);
+            // 旧内核没有 statx：拿不到时间戳时退化为「读内容比对」，
+            // 避免热加载彻底失效（配置每次轮询多读一次小文件，可忽略）。
+            const text = fsio.readFileAlloc(self.io, self.gpa, self.path, opts.max_bytes) catch |e| {
+                if (e == error.FileNotFound and self.stamp != null) {
+                    // 文件被删除：继续用内存中的文本，只记录一次
+                    self.stamp = null;
+                    const note = try std.fmt.allocPrint(self.gpa, "配置文件被删除（继续使用内存中的配置）：{s}", .{self.path});
+                    try self.notes.append(self.gpa, note);
+                }
+                return false;
+            };
+            if (std.mem.eql(u8, text, self.text)) {
+                self.gpa.free(text);
+                return false;
             }
-            return false;
+            self.gpa.free(self.text);
+            self.text = text;
+            self.stamp = null;
+            return true;
         };
         if (self.stamp) |old| {
             if (old.mtime_ms == now.mtime_ms and old.size == now.size) return false;
