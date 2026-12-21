@@ -704,7 +704,7 @@ pub const Server = struct {
         while (!self.stopped.load(.acquire)) {
             const stream = listener.accept(self.io) catch |e| {
                 if (self.stopped.load(.acquire)) return;
-                std.debug.print("[zzig.http] accept 失败：{s}\n", .{@errorName(e)});
+                logger.warn("[zzig.http] accept 失败：{s}", .{@errorName(e)});
                 continue;
             };
             if (self.stopped.load(.acquire)) {
@@ -713,7 +713,7 @@ pub const Server = struct {
                 return;
             }
             if (self.active.load(.acquire) >= self.opts.max_connections) {
-                std.debug.print("[zzig.http] 连接数已达上限 {d}，直接关闭新连接\n", .{self.opts.max_connections});
+                logger.warn("[zzig.http] 连接数已达上限 {d}，直接关闭新连接", .{self.opts.max_connections});
                 stream.close(self.io);
                 continue;
             }
@@ -729,7 +729,7 @@ pub const Server = struct {
     fn dispatchStream(self: *Server, stream: std.Io.net.Stream) void {
         if (self.opts.dispatch == .task) {
             self.task_group.concurrent(self.io, connTaskEntry, .{ self, stream }) catch |e| {
-                std.debug.print("[zzig.http] 连接任务创建失败（{s}），回退为独立线程\n", .{@errorName(e)});
+                logger.warn("[zzig.http] 连接任务创建失败（{s}），回退为独立线程", .{@errorName(e)});
                 self.spawnConnThread(stream);
             };
             return;
@@ -746,7 +746,7 @@ pub const Server = struct {
     fn spawnConnThread(self: *Server, stream: std.Io.net.Stream) void {
         const th = std.Thread.spawn(.{}, connMain, .{ self, stream }) catch |e| {
             _ = self.active.fetchSub(1, .acq_rel);
-            std.debug.print("[zzig.http] 创建连接线程失败：{s}\n", .{@errorName(e)});
+            logger.err("[zzig.http] 创建连接线程失败：{s}", .{@errorName(e)});
             stream.close(self.io);
             return;
         };
@@ -776,7 +776,7 @@ pub const Server = struct {
         const limit = if (self.opts.keep_alive) @max(self.opts.keep_alive_requests, 1) else 1;
         self.serveWithLimit(stream, limit) catch |e| switch (e) {
             error.HttpConnectionClosing => {},
-            else => std.debug.print("[zzig.http] 连接处理结束（{s}）\n", .{@errorName(e)}),
+            else => logger.warn("[zzig.http] 连接处理结束（{s}）", .{@errorName(e)}),
         };
         stream.close(self.io);
     }
@@ -1025,7 +1025,7 @@ pub const Server = struct {
 
         // 2) 解析（本库收编的零拷贝分帧，不用 std.http —— 后者要吃 39 KB 协程栈）
         const head = head_parser.parseRequestHead(head_bytes) catch |e| {
-            std.debug.print("[zzig.http] 请求头解析失败：{s}\n", .{@errorName(e)});
+            logger.warn("[zzig.http] 请求头解析失败：{s}", .{@errorName(e)});
             const msg = "{\"code\":400,\"msg\":\"bad request\"}";
             try self.writeReply(sw, .{ .status = .bad_request, .body = msg }, null, self.headerOptions(false), false);
             return false;
@@ -1129,7 +1129,7 @@ pub const Server = struct {
             if (len > 0) body = try self.readBody(stream, cb, @intCast(len), arena);
         } else if (head.is_chunked) {
             body = self.readChunkedBody(stream, cb, body_limit, arena) catch |e| {
-                std.debug.print("[zzig.http] 读分块请求体失败：{s}\n", .{@errorName(e)});
+                logger.warn("[zzig.http] 读分块请求体失败：{s}", .{@errorName(e)});
                 return false;
             };
         }
@@ -1307,8 +1307,8 @@ pub const Server = struct {
         while (filled < len) {
             var slices: [1][]u8 = .{out[filled..]};
             const n = stream.read(self.io, &slices) catch |e| {
-                std.debug.print(
-                    "[zzig.http] 读请求体失败（声明 {d} 字节，已读 {d}）：{s}\n",
+                logger.warn(
+                    "[zzig.http] 读请求体失败（声明 {d} 字节，已读 {d}）：{s}",
                     .{ len, filled, @errorName(e) },
                 );
                 return e;
