@@ -496,6 +496,10 @@ pub fn logBaseDir() []const u8 {
 /// **为什么要记住**：热加载会换 `LogPath`，而运维只需要知道「日志到底在哪」。
 /// 启动日志与 `teeStderr` 都用它，不再各自拼一遍。
 var log_dir_owned: ?[]u8 = null;
+/// `log_dir_owned` 自己的分配器：懒初始化（`ensureDefaultInit` → `page_allocator`）与正式
+/// `init`（调用方 gpa）可能先后调 `applyConfig`，不能用当前 gpa 去释放别的分配器分配的内存
+/// （2026-12-21 实测：缺配置首启时 `free of invalid memory [len: 3]` panic）。
+var log_dir_owned_gpa: ?std.mem.Allocator = null;
 
 /// 实际日志目录（未启用文件日志时返回空串）。
 pub fn logDir() []const u8 {
@@ -619,8 +623,12 @@ pub fn applyConfig(io: std.Io, gpa: std.mem.Allocator, cfg: Config) !void {
             .backups = cfg.LogFileBackups,
         });
         // 记住解析后的目录：启动日志与 stderr 落盘都用它（热加载会刷新）
-        if (log_dir_owned) |old| gpa.free(old);
+        // 用 old 自己的分配器释放（懒初始化与正式 init 的 gpa 可能不同，不能用当前 gpa 硬 release）
+        if (log_dir_owned) |old| {
+            if (log_dir_owned_gpa) |old_gpa| old_gpa.free(old);
+        }
         log_dir_owned = gpa.dupe(u8, dir) catch null;
+        log_dir_owned_gpa = gpa;
     }
 }
 
