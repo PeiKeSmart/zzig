@@ -66,6 +66,7 @@ pub const UserInfo = struct {
     client_id: []const u8 = "",
     scope: []const u8 = "",
     mobile: []const u8 = "",
+    mail: []const u8 = "",
     avatar: []const u8 = "",
     frame: []const u8 = "",
     role: []const u8 = "",
@@ -387,6 +388,12 @@ pub fn parseUserInfo(allocator: std.mem.Allocator, text: []const u8) !UserInfo {
         .client_id = try dupStr(allocator, obj.get("client_id")),
         .scope = try dupStr(allocator, obj.get("scope")),
         .mobile = try dupStr(allocator, obj.get("mobile")),
+        // 川流云口径：`mail`（部分版本/其它 IdP 用 `email`）
+        .mail = blk: {
+            const m = try dupStr(allocator, obj.get("mail"));
+            if (m.len > 0) break :blk m;
+            break :blk try dupStr(allocator, obj.get("email"));
+        },
         .avatar = try dupStr(allocator, obj.get("avatar")),
         .frame = try dupStr(allocator, obj.get("frame")),
         .role = try dupStr(allocator, obj.get("role")),
@@ -469,11 +476,13 @@ test "parseUserInfo 兼容裸对象与 {info} 信封" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const info1 = try parseUserInfo(a, "{\"sub\":\"acme:1\",\"name\":\"张三\",\"tenant\":\"acme\"}");
+    const info1 = try parseUserInfo(a, "{\"sub\":\"acme:1\",\"name\":\"张三\",\"tenant\":\"acme\",\"mail\":\"a@example.com\"}");
     try std.testing.expectEqualStrings("acme:1", info1.sub);
     try std.testing.expectEqualStrings("张三", info1.name);
+    try std.testing.expectEqualStrings("a@example.com", info1.mail);
 
-    const info2 = try parseUserInfo(a, "{\"state\":\"success\",\"info\":{\"sub\":\"acme:2\",\"name\":\"李四\"}}");
+    const info2 = try parseUserInfo(a, "{\"state\":\"success\",\"info\":{\"sub\":\"acme:2\",\"name\":\"李四\",\"email\":\"b@example.com\"}}");
+    try std.testing.expectEqualStrings("b@example.com", info2.mail);
     try std.testing.expectEqualStrings("acme:2", info2.sub);
     try std.testing.expectEqualStrings("李四", info2.name);
 }
