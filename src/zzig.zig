@@ -159,6 +159,8 @@ pub const cookie = @import("net/cookie.zig");
 /// OAuth2 / OIDC **RP** 通用件：PKCE、HS256 本地验签、IdP 客户端、会话 cookie、待完成登录表。
 /// 面向川流云（HLZX.EIP）SSO，但任何标准授权码流程都能用。
 pub const sso = @import("sso.zig");
+/// TOTP / HOTP（2FA 动态口令，RFC 6238）通用件。
+pub const totp = @import("totp.zig");
 
 /// 原生 socket 读超时（Windows AFD / POSIX setsockopt）+ TCP_NODELAY
 pub const socket_timeout = @import("net/socket_timeout.zig");
@@ -510,6 +512,7 @@ test {
     _ = @import("sso/jwt.zig");
     _ = @import("sso/session.zig");
     _ = @import("sso/client.zig");
+    _ = @import("totp.zig");
     _ = @import("http/structured_data.zig");
     _ = @import("http/pek_html.zig");
     _ = @import("http/page_kit.zig");
