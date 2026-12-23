@@ -181,6 +181,10 @@ pub const pinyin = @import("text/pinyin.zig");
 /// 哈希小工具（SHA-256 十六进制、常量时间比较）
 pub const hash = @import("crypto/hash_util.zig");
 
+/// RSA PKCS#1 v1.5 签名/验签（SHA-1/256/384/512；支付宝 RSA2、微信支付 APIv3 用）。
+/// 来源：WuKong-Lite `src/tools/rsa.zig`（同一套实现下沉到公共库，避免各项目再写一份）。
+pub const rsa_pkcs1 = @import("crypto/rsa_pkcs1.zig");
+
 /// KeeLoq 分组密码（HCS30x 跳码遥控 / RKE：64 位密钥、528 轮；64 位分组与 32 位跳码两种口径）
 pub const keeloq = @import("crypto/keeloq.zig");
 
@@ -497,6 +501,7 @@ test {
     // C# `DGResult` 兼容输出（字段名/缩进/转义与 System.Text.Json 逐字节对齐）
     _ = @import("http/dg_result.zig");
     _ = @import("crypto/rsa.zig");
+    _ = @import("crypto/rsa_pkcs1.zig");
     _ = @import("crypto/hash_util.zig");
     _ = @import("crypto/keeloq.zig");
     _ = @import("crypto/rolling_code.zig");
