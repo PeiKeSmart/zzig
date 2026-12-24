@@ -39,6 +39,49 @@ pub fn constantTimeEqlIgnoreCase(a: []const u8, b: []const u8) bool {
     return diff == 0;
 }
 
+/// FNV-1a 32 位非加密哈希（资源 id / 配置指纹用；**零分配、无分配器参数**）。
+///
+/// 口径固定：offset basis `0x811C9DC5`、prime `0x01000193`、逐字节 `h = (h ^ b) *% prime`（FNV-1a，先异或后乘）。
+/// 同口径实现也在 DCHL 的零 std 内核里（`DCHL/src/core/fnv.zig` 的 `Fnv1a32`）——
+/// 两边不互相引用（DCHL 保持零依赖 / freestanding 体积不变），靠相同向量对齐：
+/// `fnv1a32("") = 0x811C9DC5`、`fnv1a32("a") = 0xE40C292C`、`fnv1a32("foobar") = 0xBF9CF968`。
+pub const Fnv1a32 = struct {
+    pub const offset_basis: u32 = 0x811C9DC5;
+    pub const prime: u32 = 0x01000193;
+    h: u32 = offset_basis,
+
+    pub fn init() Fnv1a32 {
+        return .{};
+    }
+
+    pub fn update(self: *Fnv1a32, bytes: []const u8) void {
+        var h = self.h;
+        for (bytes) |b| h = (h ^ b) *% prime;
+        self.h = h;
+    }
+
+    pub fn updateByte(self: *Fnv1a32, b: u8) void {
+        self.h = (self.h ^ b) *% prime;
+    }
+
+    /// 小端 u16（与 `DCHL` `PanelProfile.fingerprint` 的 `fnvU16` 同口径）。
+    pub fn updateU16Le(self: *Fnv1a32, v: u16) void {
+        self.updateByte(@truncate(v));
+        self.updateByte(@truncate(v >> 8));
+    }
+
+    pub fn final(self: Fnv1a32) u32 {
+        return self.h;
+    }
+};
+
+/// FNV-1a 32 一次性：`fnv1a32(bytes)`（= `Fnv1a32` 逐步 update 后 final）。
+pub fn fnv1a32(bytes: []const u8) u32 {
+    var h = Fnv1a32.init();
+    h.update(bytes);
+    return h.final();
+}
+
 /// 业务签名口径（**C# `Array.Sort(StringComparer.Ordinal)` + 直接拼接 + SHA1**）：
 /// 各段按**字节序**升序排序后拼接，算 SHA1，输出小写 hex（栈上 40 字节，零分配）。
 ///
@@ -104,6 +147,25 @@ test "hash: constantTimeEqlIgnoreCase 保持大小写不敏感语义" {
     try testing.expect(!constantTimeEqlIgnoreCase("abc", "abd"));
     try testing.expect(!constantTimeEqlIgnoreCase("ab", "abc"));
     try testing.expect(constantTimeEqlIgnoreCase("", ""));
+}
+
+test "hash: Fnv1a32 标准向量与增量等价" {
+    try testing.expectEqual(@as(u32, 0x811C9DC5), fnv1a32(""));
+    try testing.expectEqual(@as(u32, 0xE40C292C), fnv1a32("a"));
+    try testing.expectEqual(@as(u32, 0xBF9CF968), fnv1a32("foobar"));
+
+    // 增量（update / updateByte / updateU16Le）与一次性同结果
+    var h = Fnv1a32.init();
+    h.update("foo");
+    h.updateByte('b');
+    h.update("ar");
+    try testing.expectEqual(@as(u32, 0xBF9CF968), h.final());
+
+    var a = Fnv1a32.init();
+    a.updateU16Le(0x1234);
+    var b = Fnv1a32.init();
+    b.update(&.{ 0x34, 0x12 });
+    try testing.expectEqual(b.final(), a.final());
 }
 
 test "hash: sha1Canonical 与 C# 排序拼接口径一致" {

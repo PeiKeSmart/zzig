@@ -8,7 +8,7 @@
 # - 报告落 `artifacts/regression/report-<时间戳>.txt`，原始输出同目录另存；
 # - 失败/跳过都会显式打印原因，禁止静默通过。
 param(
-    [int]$MinTests = 380,
+    [int]$MinTests = 381,
     [switch]$FmtAll,
     [switch]$Fresh
 )
