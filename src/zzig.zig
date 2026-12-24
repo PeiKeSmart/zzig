@@ -168,6 +168,8 @@ pub const socket_timeout = @import("net/socket_timeout.zig");
 pub const accept_language = @import("net/accept_language.zig");
 /// URL 规范化（SEO：同一内容只能有一个地址；前缀与后缀由调用方给）
 pub const url_canon = @import("net/url_canon.zig");
+/// TLS 证书到期探测（握手读叶子证书 notBefore/notAfter，不做信任链校验）
+pub const tls_cert = @import("net/tls_cert.zig");
 
 /// ASCII 大小写不敏感的前缀/后缀/子串判定
 pub const ascii = @import("text/ascii.zig");
@@ -513,6 +515,7 @@ test {
     _ = @import("net/socket_timeout.zig");
     _ = @import("net/accept_language.zig");
     _ = @import("net/url_canon.zig");
+    _ = @import("net/tls_cert.zig");
     _ = @import("sso/pkce.zig");
     _ = @import("sso/jwt.zig");
     _ = @import("sso/session.zig");

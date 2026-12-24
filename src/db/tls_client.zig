@@ -153,7 +153,25 @@ pub const Options = struct {
     /// Populated when `error.TlsAlert` is returned from `init`.
     alert: ?*tls.Alert = null,
 
+    /// 补丁新增（证书到期探测）：把对端**叶子证书的 DER** 拷进调用方给的缓冲区。
+    ///
+    /// 说明：证书解析完、**作任何校验之前**就拷出去 —— 证书已过期时握手会失败
+    /// （`error.CertificateExpired`），但那张证书的 `notAfter` 恰恰是调用方要读的值。
+    /// 缓冲区不够时握手报 `error.BufferTooSmall`。
+    peer_cert: ?*PeerCert = null,
+
     pub const entropy_len = 240;
+};
+
+/// 叶子证书 DER 输出（见 `Options.peer_cert`）：调用方给缓冲区，库内直接拷字节（**不分配内存**）。
+pub const PeerCert = struct {
+    buf: []u8,
+    /// 已拷入的字节数（握手跑到「收到 Certificate 消息」时被赋值；0 = 还没拿到）
+    len: usize = 0,
+
+    pub fn bytes(self: *const PeerCert) ?[]const u8 {
+        return if (self.len == 0) null else self.buf[0..self.len];
+    }
 };
 
 pub const InitError = error{
@@ -676,6 +694,15 @@ pub fn init(input: *Reader, output: *Writer, options: Options) InitError!Client 
                             };
                             const subject = try subject_cert.parse();
                             if (cert_index == 0) {
+                                // 补丁新增：先把叶子证书 DER 拷给调用方（握手缓冲区随后会被复用；
+                                // 也在下面的校验之前 —— 证书过期时握手会报错，但到期时间正是要读的值）
+                                if (options.peer_cert) |out| {
+                                    const der = certd.rest();
+                                    if (der.len > out.buf.len) return error.BufferTooSmall;
+                                    @memcpy(out.buf[0..der.len], der);
+                                    out.len = der.len;
+                                }
+
                                 // Verify the host on the first certificate.
                                 switch (options.host) {
                                     .no_verification => {},
