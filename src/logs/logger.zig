@@ -1290,15 +1290,36 @@ fn printUtf8Stack(text: []const u8) void {
         return;
     }
 
-    // UTF-16 每码元最多 3 字节 UTF-8 → 2 倍长度足够；再加终止余量
-    var buf: [build_options.max_line_bytes * 2 + 64]u16 = undefined;
-    const n = std.unicode.utf8ToUtf16Le(&buf, text) catch {
-        std.debug.print("{s}", .{text});
-        return;
-    };
+    // ★ 2026-12-27 修（批量输出越界崩溃）：`emitBatch` 会把**整批**日志（worker 一次最多 256 行）
+    // 拼成一块交给这里，旧实现用固定栈缓冲 `[max_line_bytes * 2 + 64]u16` 装不下整批 →
+    // `utf8ToUtf16LeImpl` 越界 panic（实测 `index 2112, len 2112`，一次写 15 条日志就把服务打崩）。
+    // 现在**按块**转换、按块写控制台：每块 ≤ max_line_bytes 字节 UTF-8（切点避开多字节序列中间），
+    // UTF-16 码元数 ≤ UTF-8 字节数，所以 `max_line_bytes + 64` 的栈缓冲一定够。
+    var buf: [build_options.max_line_bytes + 64]u16 = undefined;
+    var rest = text;
+    while (rest.len > 0) {
+        const piece = nextConsoleChunk(rest, build_options.max_line_bytes);
+        const take = piece.len;
+        const n = std.unicode.utf8ToUtf16Le(&buf, piece) catch {
+            std.debug.print("{s}", .{piece});
+            rest = rest[take..];
+            continue;
+        };
+        var written: w.DWORD = 0;
+        _ = compat.windows.writeConsoleW(h.?, buf[0..n], &written);
+        rest = rest[take..];
+    }
+}
 
-    var written: w.DWORD = 0;
-    _ = compat.windows.writeConsoleW(h.?, buf[0..n], &written);
+/// 控制台打印的分块：取 `text` 里不超过 `max_bytes` 字节的前缀，切点**不落在 UTF-8 多字节序列中间**。
+///
+/// 2026-12-27 修批量输出越界（见 `printUtf8Stack` 注释）时抽出来的纯函数，方便单测。
+/// `max_bytes` 至少 4（一个 UTF-8 字符最多 4 字节），否则可能切不动。
+fn nextConsoleChunk(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var take = max_bytes;
+    while (take < text.len and (text[take] & 0xC0) == 0x80) take += 1;
+    return text[0..take];
 }
 
 /// 输出一行**已格式化**的日志（同步路径，worker 与「未启用异步」时共用）。
@@ -1611,4 +1632,59 @@ test "logger：配置自愈 —— 缺键补全、补注释、多余键清理、
     const backup = try std.fmt.allocPrint(testing.allocator, "{s}.old", .{path});
     defer testing.allocator.free(backup);
     try testing.expect(config_file.getStamp(io, backup) != null);
+}
+
+test "logger：nextConsoleChunk 不切断 UTF-8 多字节序列、超长文本按块切完" {
+    // 300 个汉字（每字 3 字节 = 900 B），按 7 字节切
+    var buf: [900]u8 = undefined;
+    const han = "汉".*;
+    var n: usize = 0;
+    for (0..300) |_| {
+        @memcpy(buf[n..][0..3], &han);
+        n += 3;
+    }
+    const text = buf[0..n];
+    var rest: []const u8 = text;
+    var chunks: usize = 0;
+    while (rest.len > 0) {
+        const piece = nextConsoleChunk(rest, 7);
+        try std.testing.expect(piece.len > 0);
+        try std.testing.expect(piece.len <= 10); // 7 + 补齐到字边界（最多多 2 字节）
+        try std.testing.expect(std.unicode.utf8ValidateSlice(piece)); // 每块自身是合法 UTF-8
+        rest = rest[piece.len..];
+        chunks += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 100), chunks); // 900 B / 每块 9 B（3 个汉字）
+
+    // 短文本整块返回（单行日志路径不受影响）
+    try std.testing.expectEqualStrings("abc", nextConsoleChunk("abc", 1024));
+    try std.testing.expectEqualStrings("abc", nextConsoleChunk("abc", 4));
+
+    // 纯 ASCII 超长：恰好按 max_bytes 切
+    const ascii = "xxxxxxxxxxxxxxxxxxxx";
+    try std.testing.expectEqual(@as(usize, 8), nextConsoleChunk(ascii, 8).len);
+    try std.testing.expectEqualStrings("xxxxxxxx", nextConsoleChunk(ascii, 8));
+}
+
+test "logger：nextConsoleChunk 覆盖到「批量 15 行 × 200 字」的旧越界场景" {
+    // 旧实现把整批文本塞进 2112 个 u16 的栈缓冲；这里拼一个远超它的块，按 max_line_bytes 切就行
+    const max = build_options.max_line_bytes;
+    var buf: [6000]u8 = undefined;
+    const han = "日".*;
+    var n: usize = 0;
+    for (0..2000) |_| {
+        @memcpy(buf[n..][0..3], &han);
+        n += 3;
+    }
+    const text = buf[0..n];
+    var rest: []const u8 = text;
+    var chunks: usize = 0;
+    while (rest.len > 0) {
+        const piece = nextConsoleChunk(rest, max);
+        try std.testing.expect(piece.len <= max + 3);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(piece));
+        rest = rest[piece.len..];
+        chunks += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 6), chunks); // 6000 / 1024 → 6 块
 }
