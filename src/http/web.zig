@@ -37,6 +37,15 @@ pub const Response = router.Response;
 /// 请求。
 pub const Request = router.Request;
 
+/// 全局错误页钩子：handler 抛错（→ 500）时给浏览器看什么。
+///
+/// 框架在调钩子之前**已经**写过一条 `logger.err`（`[zzig.web] 处理 {s} {s} 失败：{s}`，
+/// 进 zzig 日志文件）；钩子只管「页面长什么样 / 什么状态码」，不需要、也不该重复记业务日志。
+pub const ErrorPageHandler = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (self: ?*anyopaque, c: *router.Ctx, err: anyerror) anyerror!Response,
+};
+
 /// 应用选项（默认值即 ASP.NET Core 约定目录）。
 pub const Options = struct {
     /// 主静态资源目录（`null` = 不提供静态资源；可改成任意相对/绝对路径）
@@ -63,6 +72,14 @@ pub const Options = struct {
     /// 面板类应用可设 `"public, max-age=600"`（有 ETag 兑底，改版 10 分钟内仍可能拿旧缓存）。
     /// 带内容哈希指纹的产物可设 `"public, max-age=31536000, immutable"`。
     static_cache_control: ?[]const u8 = null,
+
+    /// 处理失败（handler 返回 error）时的全局错误页钩子；`null` = 保持现在的 JSON 500。
+    ///
+    /// 说明（2026-12-29，用户口径详见 `Zig项目规范`）：500 不是 200、也不是 404；
+    /// 站点可以把 500 的 JSON 换成带 `noindex` 的 HTML 提示页（对浏览器更友好），
+    /// 但**日志仍然由框架先记**（`logger.err` → `zzig.Logger` → `Log/yyyy_MM_dd.log`）。
+    /// 钩子自身抛错时回落 JSON 500（不会因为错误页又挂掉把响应丢掉）。
+    error_page: ?ErrorPageHandler = null,
 };
 
 /// Web 应用。
@@ -291,17 +308,22 @@ pub const App = struct {
     /// 桥接 `http/server` 的处理函数（`server.Server.ctx` 指向本应用）。
     pub fn serverHandler(raw: *anyopaque, req: server.RequestView, arena: std.mem.Allocator) anyerror!server.Reply {
         const self: *App = @ptrCast(@alignCast(raw));
-        const response = self.dispatch(arena, .{
+        const request = Request{
             .method = @tagName(req.method),
             .path = req.path,
             .query = req.query,
             .body = req.body,
             .headers = req.headers,
             .remote_addr = req.remote_addr,
-        }) catch |e| {
+        };
+        const response = self.dispatch(arena, request) catch |e| {
             // 失败必须可定位：方法 + 路径 + 具体错误；且**必须进日志组件**（对齐 C# 全局异常过滤器），
             // 不能只写 stderr（星尘/systemd 不采集 stderr 时就是「日志里什么都没有」）。
             logger.err("[zzig.web] 处理 {s} {s} 失败：{s}", .{ @tagName(req.method), req.path, @errorName(e) });
+            // 站点配了全局错误页钩子就用它（HTML 提示页）；否则保持 JSON 500。
+            if (self.options.error_page) |ep| {
+                if (self.renderErrorPage(arena, request, ep, e)) |resp| return toReply(resp);
+            }
             const body = try std.fmt.allocPrint(
                 arena,
                 "{{\"code\":500,\"message\":\"Internal Server Error\",\"detail\":\"{s}\"}}",
@@ -314,6 +336,25 @@ pub const App = struct {
             };
         };
 
+        return toReply(response);
+    }
+
+    /// 调站点的全局错误页钩子；钩子/上下文构建失败返回 `null`，调用方回落 JSON 500。
+    fn renderErrorPage(self: *App, arena: std.mem.Allocator, request: Request, ep: ErrorPageHandler, e: anyerror) ?Response {
+        _ = self;
+        var ctx = Ctx.build(arena, request) catch |be| {
+            logger.err("[zzig.web] 错误页钩子：构建上下文失败（{s}）：{s}", .{ request.path, @errorName(be) });
+            return null;
+        };
+        defer ctx.deinit();
+        const resp = ep.call(ep.ctx, &ctx, e) catch |he| {
+            logger.err("[zzig.web] 错误页钩子失败（{s}）：{s}", .{ request.path, @errorName(he) });
+            return null;
+        };
+        return resp;
+    }
+
+    fn toReply(response: Response) server.Reply {
         return .{
             .status = response.status,
             .body = response.body,
@@ -613,6 +654,39 @@ test "web：处理失败返回 500 且带错误名" {
     };
     const reply = try App.serverHandler(@ptrCast(&app), request_view, arena);
     try testing.expectEqual(std.http.Status.internal_server_error, reply.status);
+    try testing.expect(std.mem.indexOf(u8, reply.body, "DatabaseDown") != null);
+}
+
+test "web：全局错误页钩子接管 500 响应（状态码仍 500）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = compat.currentIo();
+
+    const H = struct {
+        fn boom(_: *Ctx) anyerror!Response {
+            return error.DatabaseDown;
+        }
+        fn page(_: ?*anyopaque, c: *Ctx, e: anyerror) anyerror!Response {
+            const html = try std.fmt.allocPrint(c.arena, "<h1>服务暂时不可用</h1><p>{s}</p>", .{@errorName(e)});
+            return .{ .status = .internal_server_error, .body = html, .content_type = "text/html; charset=utf-8" };
+        }
+    };
+
+    var app = try App.init(testing.allocator, io, .{ .wwwroot = null, .error_page = .{ .call = H.page } });
+    defer app.deinit();
+    try app.get("/boom", router.handler(H.boom));
+
+    const request_view = server.RequestView{
+        .method = .GET,
+        .target = "/boom",
+        .path = "/boom",
+        .query = "",
+        .body = "",
+    };
+    const reply = try App.serverHandler(@ptrCast(&app), request_view, arena);
+    try testing.expectEqual(std.http.Status.internal_server_error, reply.status);
+    try testing.expect(std.mem.indexOf(u8, reply.body, "服务暂时不可用") != null);
     try testing.expect(std.mem.indexOf(u8, reply.body, "DatabaseDown") != null);
 }
 
