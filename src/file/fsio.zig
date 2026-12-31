@@ -74,6 +74,20 @@ pub fn writeFileAtomic(io: std.Io, allocator: std.mem.Allocator, path: []const u
     try replaceFile(io, tmp, path);
 }
 
+/// 原子写 + **落盘（fsync）**：写 `<path>.tmp` → `sync` → 替换目标。
+/// 用于崩溃后必须保住的元数据（如 Raft 硬状态 term/voted_for、WAL 检查点）；
+/// 普通配置写仍用 `writeFileAtomic`（不付 fsync 开销）。
+pub fn writeFileDurable(io: std.Io, allocator: std.mem.Allocator, path: []const u8, bytes: []const u8) !void {
+    const tmp = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp);
+    errdefer cwd().deleteFile(io, tmp) catch {};
+    var file = try cwd().createFile(io, tmp, .{});
+    defer file.close(io);
+    try file.writeStreamingAll(io, bytes);
+    try file.sync(io);
+    try replaceFile(io, tmp, path);
+}
+
 /// 递归建目录（等价 `Dir.createDirPath`，但**不依赖 statx**）。
 ///
 /// ★ 为什么不用 `std.Io.Dir.createDirPath`：
@@ -196,4 +210,31 @@ test "fsio.makePath：目录已存在/普通文件占位都不走 statx" {
     defer std.testing.allocator.free(occupied);
     try writeFile(std.testing.io, occupied, "x");
     try std.testing.expectError(error.NotDir, makePath(std.testing.io, occupied));
+}
+
+test "fsio.writeFileDurable：原子替换后内容正确、不留 .tmp" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const allocator = std.testing.allocator;
+    const base = try tmp.dir.realPathFileAlloc(std.testing.io, ".", allocator);
+    defer allocator.free(base);
+    const path = try std.fs.path.join(allocator, &.{ base, "meta.bin" });
+    defer allocator.free(path);
+
+    // 首次写
+    try writeFileDurable(std.testing.io, allocator, path, "v1");
+    const got1 = try readFileAlloc(std.testing.io, allocator, path, 1024);
+    defer allocator.free(got1);
+    try std.testing.expectEqualStrings("v1", got1);
+
+    // 覆盖写（替换已存在文件）
+    try writeFileDurable(std.testing.io, allocator, path, "version-2");
+    const got2 = try readFileAlloc(std.testing.io, allocator, path, 1024);
+    defer allocator.free(got2);
+    try std.testing.expectEqualStrings("version-2", got2);
+
+    // 不留下 .tmp
+    const tmp_leftover = try std.fmt.allocPrint(allocator, "{s}.tmp", .{path});
+    defer allocator.free(tmp_leftover);
+    try std.testing.expect(!exists(std.testing.io, tmp_leftover));
 }
