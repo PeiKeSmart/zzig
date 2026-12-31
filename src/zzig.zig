@@ -418,6 +418,8 @@ pub const db = struct {
     pub const influxdb = @import("db/influxdb.zig");
     /// ClickHouse 驱动（HTTP 8123，`default_format=JSONCompact`）
     pub const clickhouse = @import("db/clickhouse.zig");
+    /// SurrealDB 驱动（HTTP `/sql`，SurrealQL 原生语法，默认端口 8000）
+    pub const surreal = @import("db/surreal.zig");
     /// MongoDB 驱动（OP_MSG 线协议 + SCRAM-SHA-256；文档 API）
     pub const mongodb = @import("db/mongodb.zig");
     /// BSON 编解码（MongoDB 文档表示）
@@ -448,6 +450,8 @@ pub const tdengine = db.tdengine;
 pub const influxdb = db.influxdb;
 /// 便捷别名：`zzig.clickhouse` == `zzig.db.clickhouse`
 pub const clickhouse = db.clickhouse;
+/// 便捷别名：`zzig.surreal` == `zzig.db.surreal`
+pub const surreal = db.surreal;
 /// 便捷别名：`zzig.mongodb` == `zzig.db.mongodb`
 pub const mongodb = db.mongodb;
 /// 便捷别名：`zzig.bson` == `zzig.db.bson`
@@ -483,6 +487,7 @@ test {
     _ = @import("db/tdengine.zig");
     _ = @import("db/influxdb.zig");
     _ = @import("db/clickhouse.zig");
+    _ = @import("db/surreal.zig");
     _ = @import("db/mongodb.zig");
     _ = @import("db/mongodb_loopback_test.zig");
     _ = @import("db/bson.zig");
