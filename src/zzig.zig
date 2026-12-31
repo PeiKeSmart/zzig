@@ -168,6 +168,8 @@ pub const socket_timeout = @import("net/socket_timeout.zig");
 pub const accept_language = @import("net/accept_language.zig");
 /// URL 规范化（SEO：同一内容只能有一个地址；前缀与后缀由调用方给）
 pub const url_canon = @import("net/url_canon.zig");
+/// 同步 WebSocket 客户端（RFC 6455 握手 + 帧收发；SurrealDB 驱动等同步调用方用）。
+pub const websocket = @import("net/websocket.zig");
 /// TLS 证书到期探测（握手读叶子证书 notBefore/notAfter，不做信任链校验）
 pub const tls_cert = @import("net/tls_cert.zig");
 
@@ -520,6 +522,7 @@ test {
     _ = @import("net/socket_timeout.zig");
     _ = @import("net/accept_language.zig");
     _ = @import("net/url_canon.zig");
+    _ = @import("net/websocket.zig");
     _ = @import("net/tls_cert.zig");
     _ = @import("sso/pkce.zig");
     _ = @import("sso/jwt.zig");

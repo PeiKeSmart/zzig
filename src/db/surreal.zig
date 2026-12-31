@@ -1,12 +1,24 @@
-//! SurrealDB 驱动（**HTTP `/sql` 接口**，默认端口 8000）。
+//! SurrealDB 驱动（**默认 WebSocket `/rpc`，HTTP `/sql` 回退**，默认端口 8000）。
 //!
-//! SurrealDB 的「原生」入口就是 SurrealQL：`POST /sql`，body 是**纯文本 SurrealQL**，
-//! 名字空间 / 库走请求头 `surreal-ns` / `surreal-db`，鉴权走 HTTP Basic（`root:root`）。
+//! SurrealDB 的「原生」入口就是 SurrealQL：WS `/rpc` 的 `query` / HTTP `POST /sql`，
+//! 名字空间 / 库走 `surreal-ns` / `surreal-db`，鉴权在 WS 上是**连接级** `signin`
+//! （一个连接只做一次），HTTP 上是每请求 Basic。
 //!
-//! ## 协议要点（都按官方 HTTP 接口文档与 4.x 实测）
-//! - 请求：`POST http://host:8000/sql`，头 `Accept: application/json`、
-//!   `Content-Type: text/plain`、`surreal-ns`、`surreal-db`；
-//! - 响应：**逐语句**的 JSON 数组 ——
+//! ## 为何默认 WS（本机实测，SurrealDB 4.1.0-nightly，`RETURN 1` 单语句）
+//! | 方式 | 平均 |
+//! |---|---:|
+//! | HTTP `/sql` + Basic（新建连接） | 23.118 ms |
+//! | HTTP `/sql` + Basic（keep-alive） | 20.753 ms |
+//! | HTTP `/sql` + Bearer（keep-alive） | 1.962 ms |
+//! | **WebSocket `/rpc` + 连接级 signin** | **1.463 ms** |
+//!
+//! HTTP 用 Basic 时每个请求都要跑一次 argon2（`verify_pass`，m=19 MiB / t=2）→ 换 WS 会话
+//! 快 15.8×。帧层在 [`../net/websocket.zig`]，本文件只留 RPC 语义。
+//! 连接串写 `Transport=http` 可强制只用 HTTP（WS 握手失败也自动回退 HTTP）。
+//!
+//! ## 协议要点（都按官方文档与 4.x 实测）
+//! - 请求：`POST http://host:8000/sql` 或 WS `/rpc`（JSON 负载，`Sec-WebSocket-Protocol: json`）；
+//! - 响应：**逐语句**的结果 ——
 //!   `[{"status":"OK","time":"…","result":…},{"status":"ERR","time":"…","result":"错误文本"}]`；
 //!   **任一语句 `ERR` 即整体失败**（错误文案带语句序号，便于定位）；
 //! - 查询结果：`result` 是记录数组（对象数组）；标量数组 → 单列 `value`；
@@ -23,14 +35,19 @@
 //! ## 已知边界
 //! - 无自增列语义（`DEFINE SEQUENCE` + `sequence::nextval()` 才是自增）→ `lastInsertId()` 恒 0；
 //! - 事务：`Session.beginTransaction` 对它报 `error.Unsupported`（本驱动不做 `BEGIN`/`COMMIT`）。
+//!   （WS 的 `begin/commit/cancel` 是真事务，尚未接到本驱动的会话层）。
 
 const std = @import("std");
 const http = @import("../http/http.zig");
+const websocket = @import("../net/websocket.zig");
 const compat = @import("../compat.zig");
 const Value = @import("value.zig").Value;
 const Row = @import("row.zig").Row;
 
 pub const default_port: u16 = 8000;
+
+/// 传输方式（默认 WS；`http` 为回退）。
+pub const Transport = enum { ws, http };
 
 pub const Options = struct {
     host: []const u8 = "127.0.0.1",
@@ -46,6 +63,8 @@ pub const Options = struct {
     timeout_ms: u64 = 30_000,
     /// 自定义 base URL（形如 `http://host:8000`；非空时忽略 host/port/tls）
     base_url: []const u8 = "",
+    /// 传输方式：默认 WebSocket `/rpc`（实测快 15.8×）；`http` 强制 HTTP `/sql`
+    transport: Transport = .ws,
 };
 
 pub const Error = error{
@@ -85,6 +104,12 @@ pub const Conn = struct {
     /// 是否已在服务端确保 ns/db 存在（SurrealDB 4.x 不隐式建库：
     /// ns/db 不存在时 `INFO FOR DB` / `DEFINE TABLE` 全报 `NotFound`）
     ensured: bool = false,
+    /// WebSocket 连接（`null` = 未建/已断）；`ws_disabled` 后不再尝试
+    ws: ?websocket.Conn = null,
+    /// `true` = 永久回退 HTTP（没配 WS 目标、或建连/鉴权失败）
+    ws_disabled: bool = false,
+    /// WS RPC 请求 id 计数器
+    ws_next_id: u64 = 0,
 
     pub fn open(gpa: std.mem.Allocator, opts: Options) !Conn {
         var self = Conn{
@@ -93,6 +118,7 @@ pub const Conn = struct {
             .tls = opts.tls,
             .timeout_ms = opts.timeout_ms,
             .client = .{ .allocator = gpa, .io = compat.currentIo() },
+            .ws_disabled = opts.transport == .http or opts.tls or (opts.base_url.len > 0 and !std.mem.startsWith(u8, opts.base_url, "http://")),
         };
         errdefer self.client.deinit();
 
@@ -126,6 +152,8 @@ pub const Conn = struct {
     }
 
     pub fn deinit(self: *Conn) void {
+        if (self.ws) |*ws| ws.deinit();
+        self.ws = null;
         self.client.deinit();
         self.freeStrings();
     }
@@ -201,17 +229,199 @@ pub const Conn = struct {
         const ns = try quoteIdentAlloc(arena, self.namespace);
         const db = try quoteIdentAlloc(arena, self.database);
         const sql = try std.fmt.allocPrint(arena, "DEFINE NAMESPACE IF NOT EXISTS {s}; DEFINE DATABASE IF NOT EXISTS {s}", .{ ns, db });
-        const body = try self.postSqlAlloc(arena, sql);
-        _ = try self.parseRoot(arena, body);
+        _ = try self.rawStatementsAlloc(arena, sql);
         self.ensured = true;
+    }
+
+    /// 发语句（不做 ensure）：**WS 优先**，WS 不可用/断开回退 HTTP `/sql`。
+    fn rawStatementsAlloc(self: *Conn, a: std.mem.Allocator, sql: []const u8) !Result {
+        if (try self.wsQueryOrNull(a, sql)) |res| return res;
+        const body = try self.postSqlAlloc(a, sql);
+        return self.parseRoot(a, body);
+    }
+
+    /// 走 WebSocket `/rpc` 的 `query`；返回 `null` = 回退 HTTP（已打日志）。
+    fn wsQueryOrNull(self: *Conn, a: std.mem.Allocator, sql: []const u8) !?Result {
+        if (self.ws_disabled) return null;
+        // 参数 JSON：`["<sql>"]`（字符串转义用 writeJsonCompact）
+        var params: std.ArrayListUnmanaged(u8) = .empty;
+        defer params.deinit(a);
+        try params.append(a, '[');
+        try writeJsonCompact(a, &params, .{ .string = sql });
+        try params.append(a, ']');
+
+        var attempt: usize = 0;
+        while (attempt < 2) : (attempt += 1) {
+            if (self.ws == null and !self.wsConnect(a)) return null;
+            const value = try self.wsCall(a, "query", params.items);
+            if (value) |result| return try self.parseStatementsValue(a, result);
+            // 连接级失败（wsCall 已断开并打日志）：重连一次
+        }
+        return null;
+    }
+
+    /// 建立 WS 连接并做连接级鉴权（`signin` → `use ns db`）；失败永久回退 HTTP。
+    fn wsConnect(self: *Conn, a: std.mem.Allocator) bool {
+        if (self.ws_disabled) return false;
+        const io = self.client.io;
+        self.ws = websocket.Conn.connect(
+            io,
+            self.gpa,
+            self.host,
+            self.port,
+            "/rpc",
+            "json",
+            &.{
+                .{ .name = "surreal-ns", .value = self.namespace },
+                .{ .name = "surreal-db", .value = self.database },
+            },
+            @intCast(@min(self.timeout_ms, std.math.maxInt(u32))),
+        ) catch |e| {
+            self.ws_disabled = true;
+            self.setError(
+                "SurrealDB WebSocket 建连失败（{s}:{d} ns={s} db={s}）：{s}，已改用 HTTP /sql",
+                .{ self.host, self.port, self.namespace, self.database, @errorName(e) },
+            );
+            std.debug.print("[zzig.surreal] {s}\n", .{self.lastError()});
+            return false;
+        };
+
+        // signin：参数 [{user, pass}]
+        var signin: std.ArrayListUnmanaged(u8) = .empty;
+        defer signin.deinit(a);
+        signin.appendSlice(a, "[{\"user\":") catch {
+            self.dropWs();
+            return false;
+        };
+        writeJsonCompact(a, &signin, .{ .string = self.user }) catch {
+            self.dropWs();
+            return false;
+        };
+        signin.appendSlice(a, ",\"pass\":") catch {
+            self.dropWs();
+            return false;
+        };
+        writeJsonCompact(a, &signin, .{ .string = self.password }) catch {
+            self.dropWs();
+            return false;
+        };
+        signin.appendSlice(a, "}]") catch {
+            self.dropWs();
+            return false;
+        };
+
+        const signed = self.wsCall(a, "signin", signin.items) catch {
+            self.dropWs();
+            return false;
+        };
+        const ok = signed != null;
+        if (!ok) {
+            self.ws_disabled = true;
+            self.dropWs();
+            return false;
+        }
+
+        // use：参数 [ns, db]（root 令牌本身不带 ns/db）
+        var use_params: std.ArrayListUnmanaged(u8) = .empty;
+        defer use_params.deinit(a);
+        use_params.append(a, '[') catch {
+            self.dropWs();
+            return false;
+        };
+        writeJsonCompact(a, &use_params, .{ .string = self.namespace }) catch {
+            self.dropWs();
+            return false;
+        };
+        use_params.append(a, ',') catch {
+            self.dropWs();
+            return false;
+        };
+        writeJsonCompact(a, &use_params, .{ .string = self.database }) catch {
+            self.dropWs();
+            return false;
+        };
+        use_params.append(a, ']') catch {
+            self.dropWs();
+            return false;
+        };
+        const used = self.wsCall(a, "use", use_params.items) catch {
+            self.dropWs();
+            return false;
+        };
+        if (used == null) {
+            self.dropWs();
+            return false;
+        }
+        return true;
+    }
+
+    /// 在 WS 连接上做一次 RPC：回 `result` 值；**连接级失败回 `null`**（已断开连接并打日志），
+    /// 服务端业务错误（响应带 `error`）报 `Error.Server`。
+    fn wsCall(self: *Conn, a: std.mem.Allocator, method: []const u8, params_json: []const u8) !?std.json.Value {
+        const ws = if (self.ws) |*c| c else return null;
+        self.ws_next_id += 1;
+        const id = self.ws_next_id;
+
+        var req: std.ArrayListUnmanaged(u8) = .empty;
+        defer req.deinit(a);
+        var numbuf: [32]u8 = undefined;
+        try req.appendSlice(a, "{\"id\":");
+        try req.appendSlice(a, std.fmt.bufPrint(&numbuf, "{d}", .{id}) catch "0");
+        try req.appendSlice(a, ",\"method\":");
+        try writeJsonCompact(a, &req, .{ .string = method });
+        try req.appendSlice(a, ",\"params\":");
+        try req.appendSlice(a, params_json);
+        try req.append(a, '}');
+
+        ws.sendText(req.items) catch |e| {
+            self.setError("SurrealDB WebSocket 发送失败（method={s}）：{s}", .{ method, @errorName(e) });
+            std.debug.print("[zzig.surreal] {s}\n", .{self.lastError()});
+            self.dropWs();
+            return null;
+        };
+        const text = ws.recvTextAlloc(a) catch |e| {
+            self.setError("SurrealDB WebSocket 接收失败（method={s}）：{s}", .{ method, @errorName(e) });
+            std.debug.print("[zzig.surreal] {s}\n", .{self.lastError()});
+            self.dropWs();
+            return null;
+        };
+
+        const parsed = std.json.parseFromSlice(std.json.Value, a, text, .{}) catch {
+            self.setError("SurrealDB WS 响应不是合法 JSON：{s}", .{truncate(text, 240)});
+            std.debug.print("[zzig.surreal] {s}\n", .{self.lastError()});
+            return Error.Protocol;
+        };
+        const obj = switch (parsed.value) {
+            .object => |o| o,
+            else => {
+                self.setError("SurrealDB WS 响应不是对象：{s}", .{truncate(text, 240)});
+                return Error.Protocol;
+            },
+        };
+        if (obj.get("error")) |errv| {
+            const msg = switch (errv) {
+                .object => |eo| (if (eo.get("message")) |m| (if (m == .string) m.string else "") else ""),
+                .string => |s| s,
+                else => "",
+            };
+            self.setError("SurrealDB RPC {s} 失败：{s}", .{ method, truncate(msg, 300) });
+            std.debug.print("[zzig.surreal] {s}\n", .{self.lastError()});
+            return Error.Server;
+        }
+        return obj.get("result") orelse std.json.Value.null;
+    }
+
+    /// 丢掉 WS 连接（下次请求重建）。
+    fn dropWs(self: *Conn) void {
+        if (self.ws) |*ws| ws.deinit();
+        self.ws = null;
     }
 
     /// 执行写语句 / DDL，返回影响行数（`result` 数组长度；`NONE` 记 0）。
     pub fn exec(self: *Conn, arena: std.mem.Allocator, sql: []const u8, params: []const Value) !u64 {
         try self.ensureScope(arena);
         const text = try surrealInlineParamsAlloc(arena, sql, params);
-        const body = try self.postSqlAlloc(arena, text);
-        return switch (try self.parseRoot(arena, body)) {
+        return switch (try self.rawStatementsAlloc(arena, text)) {
             .ok => 0,
             .rows => |rows| rows.rows.len,
         };
@@ -220,8 +430,7 @@ pub const Conn = struct {
     pub fn queryAlloc(self: *Conn, arena: std.mem.Allocator, sql: []const u8, params: []const Value) !Result {
         try self.ensureScope(arena);
         const text = try surrealInlineParamsAlloc(arena, sql, params);
-        const body = try self.postSqlAlloc(arena, text);
-        return self.parseRoot(arena, body);
+        return self.rawStatementsAlloc(arena, text);
     }
 
     /// 探活：`RETURN true`。
@@ -249,19 +458,24 @@ pub const Conn = struct {
         return a.dupe(u8, std.mem.trim(u8, resp.body, " \t\r\n"));
     }
 
-    /// 解析 `/sql` 响应：任一语句 ERR 即失败；返回**最后一条**语句的结果。
+    /// 解析 `/sql` 响应体：[`parseStatementsValue`]。
     fn parseRoot(self: *Conn, a: std.mem.Allocator, body: []const u8) !Result {
-        var parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
+        const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
             self.setError("SurrealDB 响应不是合法 JSON：{s}", .{truncate(body, 240)});
             std.debug.print("[zzig.surreal] {s}\n", .{self.lastError()});
             return Error.Protocol;
         };
         defer parsed.deinit();
+        return self.parseStatementsValue(a, parsed.value);
+    }
 
-        const items = switch (parsed.value) {
+    /// 逐语句结果数组（HTTP `/sql` 响应体与 WS `query` 的 `result` 形状一致）：
+    /// 任一语句 ERR 即失败；返回**最后一条**语句的结果。
+    fn parseStatementsValue(self: *Conn, a: std.mem.Allocator, value: std.json.Value) !Result {
+        const items = switch (value) {
             .array => |arr| arr,
             else => {
-                self.setError("SurrealDB 响应不是语句数组：{s}", .{truncate(body, 240)});
+                self.setError("SurrealDB 响应不是语句数组：{s}", .{truncate(valueTextAlloc(a, value), 240)});
                 return Error.Protocol;
             },
         };
@@ -271,7 +485,7 @@ pub const Conn = struct {
             const obj = switch (item) {
                 .object => |o| o,
                 else => {
-                    self.setError("SurrealDB 响应第 {d} 项不是对象：{s}", .{ index, truncate(body, 200) });
+                    self.setError("SurrealDB 响应第 {d} 项不是对象：{s}", .{ index, truncate(valueTextAlloc(a, item), 200) });
                     return Error.Protocol;
                 },
             };
@@ -289,8 +503,8 @@ pub const Conn = struct {
             last = result;
         }
 
-        const value = last orelse return .{ .ok = .{} };
-        const rows = try jsonValueToRows(a, value);
+        const last_value = last orelse return .{ .ok = .{} };
+        const rows = try jsonValueToRows(a, last_value);
         self.last_rows = rows.len;
         if (rows.len == 0) return .{ .ok = .{} };
         return .{ .rows = .{ .rows = rows } };
@@ -308,6 +522,13 @@ fn quoteIdentAlloc(a: std.mem.Allocator, ident: []const u8) ![]u8 {
     }
     try out.append(a, '`');
     return out.toOwnedSlice(a);
+}
+
+/// 把 JSON 值渲成紧凑文本（仅错误提示用；分配失败回空串）。
+fn valueTextAlloc(a: std.mem.Allocator, value: std.json.Value) []const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    writeJsonCompact(a, &out, value) catch return "";
+    return out.items;
 }
 
 fn truncate(s: []const u8, max: usize) []const u8 {
