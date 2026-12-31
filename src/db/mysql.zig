@@ -129,6 +129,8 @@ pub const ColumnType = enum(u8) {
     var_string = 253,
     string = 254,
     geometry = 255,
+    /// wodenbase 向量列（`MYSQL_TYPE_VECTOR` = 242；MySQL 8 没有该类型，是 wodenbase 的扩展）
+    vector = 242,
     _,
 };
 
@@ -1839,6 +1841,42 @@ pub fn parseBinaryRow(arena: std.mem.Allocator, payload: []const u8, columns: []
     return .{ .names = try names.toOwnedSlice(arena), .values = try values.toOwnedSlice(arena) };
 }
 
+/// wodenbase `MYSQL_TYPE_VECTOR`（242）字节 → 文本 `[1, 2, 3]`。
+///
+/// 两种形态都接（实测 wodenbase 1.2.1，`vector_result_format` 默认 NATIVE）：
+/// - 文本协议给的是 `[1,2,3,4]` 这种文本 → 以 `[` 开头就原样保留（去掉首尾空白）；
+/// - 二进制协议 / NATIVE 格式给的是 **小端 f32 数组** → 每 4 字节解一个 f32；
+/// - 长度不是 4 的倍数（例如 BINARY 元素类型）→ 退化为十六进制文本，绝不静默丢字节。
+pub fn vectorTextAlloc(arena: std.mem.Allocator, raw: []const u8) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '[') return try arena.dupe(u8, trimmed);
+    if (raw.len == 0) return try arena.dupe(u8, "[]");
+
+    var out: std.ArrayList(u8) = .empty;
+    if (raw.len % 4 != 0) {
+        try out.appendSlice(arena, "0x");
+        for (raw) |b| {
+            var hb: [2]u8 = undefined;
+            _ = std.fmt.bufPrint(&hb, "{x:0>2}", .{b}) catch unreachable;
+            try out.appendSlice(arena, &hb);
+        }
+        return try out.toOwnedSlice(arena);
+    }
+
+    try out.append(arena, '[');
+    var i: usize = 0;
+    while (i < raw.len) : (i += 4) {
+        if (i > 0) try out.append(arena, ',');
+        const bits = std.mem.readInt(u32, raw[i..][0..4], .little);
+        const f: f32 = @bitCast(bits);
+        var num_buf: [32]u8 = undefined;
+        const text = std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch unreachable;
+        try out.appendSlice(arena, text);
+    }
+    try out.append(arena, ']');
+    return try out.toOwnedSlice(arena);
+}
+
 fn textValue(arena: std.mem.Allocator, col: Column, raw: []const u8) !Value {
     switch (col.type) {
         .tiny, .short, .long, .longlong, .int24, .year => {
@@ -1886,6 +1924,8 @@ fn textValue(arena: std.mem.Allocator, col: Column, raw: []const u8) !Value {
             if (col.isBinaryCharset()) return .{ .blob = try arena.dupe(u8, raw) };
             return .{ .text = try arena.dupe(u8, raw) };
         },
+        // wodenbase 向量列（242）：统一给文本 `[x, y, z]`（与 ZCode `DataType.Vector` 口径一致）
+        .vector => return .{ .text = try vectorTextAlloc(arena, raw) },
         // 未知/新增类型：按文本保留，绝不静默丢弃
         else => {
             return .{ .text = try arena.dupe(u8, raw) };
@@ -1966,6 +2006,8 @@ fn binaryValue(arena: std.mem.Allocator, col: Column, payload: []const u8, pos: 
                 else
                     .{ .text = try arena.dupe(u8, raw) },
                 .geometry => .{ .blob = try arena.dupe(u8, raw) },
+                // wodenbase 向量列（242）：原生小端 f32 字节 → 文本 `[x, y, z]`
+                .vector => .{ .text = try vectorTextAlloc(arena, raw) },
                 else => if (col.isBinaryCharset())
                     .{ .blob = try arena.dupe(u8, raw) }
                 else
@@ -2481,4 +2523,29 @@ test "MySQL - 列定义解析（协议 4.1）" {
     try testing.expectEqual(@as(u32, 255), col.length);
     try testing.expect(!col.isUnsigned());
     try testing.expect((col.flags & ColumnFlags.not_null) != 0);
+}
+
+test "wodenbase 向量列（MYSQL_TYPE_VECTOR=242）解码为文本" {
+    const a = std.testing.allocator;
+
+    // 原生小端 f32：1.0 / 2.5
+    var bytes: [8]u8 = undefined;
+    std.mem.writeInt(u32, bytes[0..4], @bitCast(@as(f32, 1.0)), .little);
+    std.mem.writeInt(u32, bytes[4..8], @bitCast(@as(f32, 2.5)), .little);
+    const text = try vectorTextAlloc(a, bytes[0..]);
+    defer a.free(text);
+    try testing.expectEqualStrings("[1,2.5]", text);
+
+    // 文本协议下已是 `[1,2,3]` → 原样（只去首尾空白）
+    const text2 = try vectorTextAlloc(a, " [1,2,3] ");
+    defer a.free(text2);
+    try testing.expectEqualStrings("[1,2,3]", text2);
+
+    // 长度不是 4 的倍数 → 十六进制兜底，不丢字节
+    const text3 = try vectorTextAlloc(a, &.{ 0x01, 0xab });
+    defer a.free(text3);
+    try testing.expectEqualStrings("0x01ab", text3);
+
+    // 类型枚举值锁定（wodenbase 扩展号）
+    try testing.expectEqual(@as(u8, 242), @backingInt(ColumnType.vector));
 }
