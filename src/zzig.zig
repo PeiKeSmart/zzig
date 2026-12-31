@@ -166,6 +166,18 @@ pub const totp = @import("totp.zig");
 pub const socket_timeout = @import("net/socket_timeout.zig");
 /// `Accept-Language` 解析与语言挑选（多语言站点的通用能力）
 pub const accept_language = @import("net/accept_language.zig");
+
+/// 主机:端口 解析（"host:port" / "[::1]:7302"）→ HostPort / IpAddress
+pub const hostport = @import("net/hostport.zig");
+
+/// 带超时的 TCP connect（显式传 io；Windows 不支持 `ConnectOptions.timeout`，会 panic）
+pub const connect = @import("net/connect.zig");
+
+/// 长度前缀帧长连接件（`[u32 len][payload]`，Conn 持读写缓冲）
+pub const framing = @import("net/framing.zig");
+
+/// 命令行参数小工具（`--key=value`）：flagValue / flagInt
+pub const cli_args = @import("cli/args.zig");
 /// URL 规范化（SEO：同一内容只能有一个地址；前缀与后缀由调用方给）
 pub const url_canon = @import("net/url_canon.zig");
 /// 同步 WebSocket 客户端（RFC 6455 握手 + 帧收发；SurrealDB 驱动等同步调用方用）。
@@ -521,6 +533,10 @@ test {
     _ = @import("net/url.zig");
     _ = @import("net/socket_timeout.zig");
     _ = @import("net/accept_language.zig");
+    _ = @import("net/hostport.zig");
+    _ = @import("net/connect.zig");
+    _ = @import("net/framing.zig");
+    _ = @import("cli/args.zig");
     _ = @import("net/url_canon.zig");
     _ = @import("net/websocket.zig");
     _ = @import("net/tls_cert.zig");
