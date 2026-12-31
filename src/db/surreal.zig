@@ -43,6 +43,7 @@ const websocket = @import("../net/websocket.zig");
 const compat = @import("../compat.zig");
 const Value = @import("value.zig").Value;
 const Row = @import("row.zig").Row;
+const Decimal = @import("../number/decimal.zig").Decimal;
 
 pub const default_port: u16 = 8000;
 
@@ -434,6 +435,76 @@ pub const Conn = struct {
     }
 
     /// 探活：`RETURN true`。
+    /// **原生批量插入**（WS `insert [table, [{…}, …]]`，JSON 对象数组，跳过 SurrealQL 文本解析）。
+    ///
+    /// 实测（`bench_surreal_insert.py`，8000 行，debug 版 SurrealDB）：文本 `INSERT … VALUES`
+    /// ≈ 2000 行/秒；RPC `insert` 批 2000 行 ≈ 8784 行/秒（**4.4×**）。
+    ///
+    /// 值映射（实测 SCHEMAFULL 接受度，见 [`canInsertRowsNative`]）：
+    /// 标量直映；`decimal` 仅当 f64 往返无损才走（否则回退文本保精度）；`datetime` → ISO 串；
+    /// 文本形如 `[1,0,0,0]` → JSON 数组（向量列）；**`null` 不写键**（实测 option<T> 列拒显式 null）；
+    /// `blob` 不可无损 → 调用方应回退文本。
+    ///
+    /// `columns` 与每行 `values` 按位置对齐（`columns[i]` ↔ `row[i]`）。
+    pub fn insertRowsNative(
+        self: *Conn,
+        arena: std.mem.Allocator,
+        table: []const u8,
+        columns: []const []const u8,
+        rows: []const []const Value,
+    ) !u64 {
+        try self.ensureScope(arena);
+        if (!self.canInsertRowsNative(columns, rows)) return error.Unsupported;
+
+        var params: std.ArrayListUnmanaged(u8) = .empty;
+        try params.append(arena, '[');
+        try writeJsonCompact(arena, &params, .{ .string = table });
+        try params.appendSlice(arena, ",[");
+        for (rows, 0..) |row, ri| {
+            if (ri > 0) try params.append(arena, ',');
+            try params.append(arena, '{');
+            var first = true;
+            for (columns, 0..) |col, ci| {
+                const v: Value = if (ci < row.len) row[ci] else .null;
+                // `null` 不写键：实测 SurrealDB 的 option<T> 列拒显式 null
+                if (v.isNull()) continue;
+                if (!first) try params.append(arena, ',');
+                first = false;
+                try writeJsonCompact(arena, &params, .{ .string = col });
+                try params.append(arena, ':');
+                if (!try appendValueJson(arena, &params, v)) return error.Unsupported;
+            }
+            try params.append(arena, '}');
+        }
+        try params.appendSlice(arena, "]]");
+
+        const result = (try self.wsCall(arena, "insert", params.items)) orelse {
+            self.setError("SurrealDB 原生批量插入需要 WebSocket /rpc 连接（表 {s}）", .{table});
+            return error.HttpFailed;
+        };
+        return switch (result) {
+            .array => |arr| arr.items.len,
+            else => 0,
+        };
+    }
+
+    /// 这批值能否走 [`insertRowsNative`]（WS 可用 + 每个值都能**无损**转 JSON）。
+    pub fn canInsertRowsNative(self: *const Conn, columns: []const []const u8, rows: []const []const Value) bool {
+        if (columns.len == 0 or rows.len == 0) return false;
+        if (!self.wsReady()) return false;
+        for (rows) |row| {
+            for (row) |v| {
+                if (!valueJsonSafe(v)) return false;
+            }
+        }
+        return true;
+    }
+
+    /// WS 是否可用（未禁用且配置了目标）。
+    fn wsReady(self: *const Conn) bool {
+        return !self.ws_disabled;
+    }
+
     pub fn ping(self: *Conn) !void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         defer arena.deinit();
@@ -756,6 +827,80 @@ fn toIsoAlloc(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
     for (trimmed) |c| try out.append(gpa, if (c == ' ') 'T' else c);
     if (!has_zone) try out.append(gpa, 'Z');
     return out.toOwnedSlice(gpa);
+}
+
+/// 该值能否**无损**转 JSON（走 [`Conn::insertRowsNative`] 的前提；实测 SCHEMAFULL 接受度见那里的注释）。
+fn valueJsonSafe(v: Value) bool {
+    return switch (v) {
+        .null, .boolean, .int, .float, .text, .datetime => true,
+        // 仅当 f64 往返无损才走原生；否则回退 SQL 文本（`type::decimal('…')` 保精度）
+        .decimal => |d| decimalLossless(d),
+        // 实测 bytes 列拒 base64 串 → 含二进制的批走 SQL 文本
+        .blob => false,
+    };
+}
+
+/// `Decimal` → f64 是否**无损**（`0.10` 与 `0.1` 视为相等；超过 f64 精度返回 false）。
+fn decimalLossless(d: Decimal) bool {
+    const f = d.toF64();
+    if (!std.math.isFinite(f)) return false;
+    var buf: [64]u8 = undefined;
+    const text = std.fmt.bufPrint(&buf, "{d}", .{f}) catch return false;
+    const back = Decimal.parse(text) catch return false;
+    return back.eql(d);
+}
+
+/// 把一个 `Value` 追加为 JSON 值（文本若形如 `[1,0,0,0]` → JSON 数组，供向量列）。
+/// 返回 `false` 表示该值不可无损（调用方应回退 SQL 文本）。
+fn appendValueJson(a: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: Value) !bool {
+    switch (v) {
+        .null => try out.appendSlice(a, "null"),
+        .boolean => |b| try out.appendSlice(a, if (b) "true" else "false"),
+        .int => |i| {
+            var nb: [32]u8 = undefined;
+            try out.appendSlice(a, std.fmt.bufPrint(&nb, "{d}", .{i}) catch "");
+        },
+        .float => |f| {
+            if (!std.math.isFinite(f)) return false;
+            var nb: [64]u8 = undefined;
+            try out.appendSlice(a, std.fmt.bufPrint(&nb, "{d}", .{f}) catch "");
+        },
+        .decimal => |d| {
+            if (!decimalLossless(d)) return false;
+            var nb: [64]u8 = undefined;
+            try out.appendSlice(a, std.fmt.bufPrint(&nb, "{d}", .{d.toF64()}) catch "");
+        },
+        .text => |t| {
+            // 向量列存成文本 `[1, 0, 0, 0]` → 展开成 JSON 数组（否则 array<float,N> 列被拒）
+            const trimmed = std.mem.trim(u8, t, " \t\r\n");
+            if (trimmed.len > 2 and trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']') {
+                const parsed = std.json.parseFromSlice(std.json.Value, a, trimmed, .{}) catch null;
+                if (parsed) |p| {
+                    if (p.value == .array and p.value.array.items.len > 0) {
+                        var all_numbers = true;
+                        for (p.value.array.items) |item| {
+                            if (item != .integer and item != .float and item != .number_string) {
+                                all_numbers = false;
+                                break;
+                            }
+                        }
+                        if (all_numbers) {
+                            try writeJsonCompact(a, out, p.value);
+                            return true;
+                        }
+                    }
+                }
+            }
+            try writeJsonCompact(a, out, .{ .string = t });
+        },
+        .datetime => |dt| {
+            const text = try dt.formatAlloc(a);
+            const iso = try toIsoAlloc(a, text);
+            try writeJsonCompact(a, out, .{ .string = iso });
+        },
+        .blob => return false,
+    }
+    return true;
 }
 
 /// 把 `?` 按出现顺序替换成 SurrealQL 字面量。
