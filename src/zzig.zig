@@ -197,6 +197,10 @@ pub const pinyin = @import("text/pinyin.zig");
 /// 哈希小工具（SHA-256 十六进制、常量时间比较）
 pub const hash = @import("crypto/hash_util.zig");
 
+/// 口令散列（`$算法$盐$散列`，与 C# `NewLife.Security.SaltPasswordProvider` / Rust `dhrust::sign::password` 字节级互通）
+/// 来源：Pek.SSO `src/password.zig`（2027-01-01 下沉到公共库）；算法 md5 / sha1 / sha512 / md5+sha1 / md5+sha512。
+pub const password = @import("crypto/password.zig");
+
 /// RSA PKCS#1 v1.5 签名/验签（SHA-1/256/384/512；支付宝 RSA2、微信支付 APIv3 用）。
 /// 来源：WuKong-Lite `src/tools/rsa.zig`（同一套实现下沉到公共库，避免各项目再写一份）。
 pub const rsa_pkcs1 = @import("crypto/rsa_pkcs1.zig");
@@ -524,7 +528,9 @@ test {
     _ = @import("crypto/rsa.zig");
     _ = @import("crypto/rsa_pkcs1.zig");
     _ = @import("crypto/hash_util.zig");
+    _ = @import("crypto/password.zig");
     _ = @import("crypto/keeloq.zig");
+    _ = @import("string/guid.zig");
     _ = @import("crypto/rolling_code.zig");
     _ = @import("crypto/hcs30x.zig");
     _ = @import("crypto/hcs30x_pwm.zig");

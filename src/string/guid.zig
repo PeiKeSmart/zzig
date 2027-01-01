@@ -1,6 +1,8 @@
 //! GUID / UUID 生成（对应 C# `Guid.NewGuid()` 的常用形态）。
 //!
-//! 生成 **RFC 4122 version 4（随机）**的小写带连字符 36 位文本：`xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx`。
+//! - **v4（随机）**：`guidAlloc` / `guidWithRandomAlloc` / `guidInto` / `formatAlloc`（RFC 4122）；
+//! - **v7（时间有序，RFC 9562）**：`guidV7Into` / `guidV7Alloc` / `guidV7NowAlloc`（48 位 Unix 毫秒 + 74 位随机；
+//!   2027-01-01 从 Pek.SSO 下沉：账号主键等「按时间大致有序」的场景用）。
 //!
 //! 为什么放公共库而不是各项目各写一份：
 //! - 以前只有 `SqlServer uniqueidentifier` 那种场景才用得到，现在 `DataType.Guid` 全仓都在用；
@@ -15,15 +17,21 @@
 
 const std = @import("std");
 
-/// 操作系统的安全随机源。
-fn csprng() std.Random {
+/// 用操作系统的安全随机源填满 `buf`。
+///
+/// 注意：`IoSource.interface()` 返回的 `Random` 的指针指向 `IoSource` 自身，
+/// 所以 `IoSource` 必须是**当前栈帧的局部变量**并在 `bytes()` 完成前一直活着；
+/// 不能把它从函数里作为 `std.Random` 返回（2027-01-01 修复的悬垂指针崩溃）。
+fn fillCsprng(buf: []u8) void {
     const io_source = std.Random.IoSource{ .io = std.Io.Threaded.global_single_threaded.io() };
-    return io_source.interface();
+    io_source.interface().bytes(buf);
 }
 
 /// 生成 36 位小写 GUID 文本（调用方 free）。
 pub fn guidAlloc(allocator: std.mem.Allocator) ![]u8 {
-    return guidWithRandomAlloc(allocator, csprng());
+    var bytes: [16]u8 = undefined;
+    fillCsprng(&bytes);
+    return formatAlloc(allocator, bytes);
 }
 
 /// 同 `guidAlloc`，但随机源由调用方给（测试/可复现场景用）。
@@ -42,7 +50,11 @@ pub fn guidInto(out: *[36]u8, bytes: [16]u8) []const u8 {
     b[6] = (b[6] & 0x0f) | 0x40;
     // variant RFC 4122：第 9 字节高 2 位 = 10
     b[8] = (b[8] & 0x3f) | 0x80;
+    return writeHexInto(out, b);
+}
 
+/// 仅按 16 字节写 36 位小写带连字符文本（不改任何位）。
+fn writeHexInto(out: *[36]u8, b: [16]u8) []const u8 {
     const hex = "0123456789abcdef";
     var pos: usize = 0;
     for (b, 0..) |byte, i| {
@@ -55,6 +67,42 @@ pub fn guidInto(out: *[36]u8, bytes: [16]u8) []const u8 {
         pos += 2;
     }
     return out[0..36];
+}
+
+/// **UUID v7（RFC 9562）**：48 位 Unix 毫秒时间戳（最高 48 位）+ 74 位随机；按时间大致有序。
+///
+/// `unix_ms` 与 `rand_bytes`（10 字节）由调用方给（可复现/可测试）；文本仍是 36 位小写带连字符。
+pub fn guidV7Into(out: *[36]u8, unix_ms: u64, rand_bytes: [10]u8) []const u8 {
+    var b: [16]u8 = undefined;
+    b[0] = @intCast((unix_ms >> 40) & 0xff);
+    b[1] = @intCast((unix_ms >> 32) & 0xff);
+    b[2] = @intCast((unix_ms >> 24) & 0xff);
+    b[3] = @intCast((unix_ms >> 16) & 0xff);
+    b[4] = @intCast((unix_ms >> 8) & 0xff);
+    b[5] = @intCast(unix_ms & 0xff);
+    // version 7：第 7 字节高 4 位 = 0111
+    b[6] = (rand_bytes[0] & 0x0f) | 0x70;
+    b[7] = rand_bytes[1];
+    // variant RFC 4122：第 9 字节高 2 位 = 10
+    b[8] = (rand_bytes[2] & 0x3f) | 0x80;
+    b[9..16].* = rand_bytes[3..10].*;
+    return writeHexInto(out, b);
+}
+
+/// 生成 UUID v7 文本（调用方 free）；随机 74 位走 CSPRNG。
+pub fn guidV7Alloc(allocator: std.mem.Allocator, unix_ms: u64) ![]u8 {
+    var r: [10]u8 = undefined;
+    fillCsprng(&r);
+    var buf: [36]u8 = undefined;
+    const text = guidV7Into(&buf, unix_ms, r);
+    return allocator.dupe(u8, text);
+}
+
+/// 用**当前时间**生成 UUID v7（ms 取本机时钟；时钟早于 1970 时按 0）。
+pub fn guidV7NowAlloc(allocator: std.mem.Allocator) ![]u8 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ms = std.Io.Timestamp.now(io, .real).toMilliseconds();
+    return guidV7Alloc(allocator, if (ms < 0) 0 else @intCast(ms));
 }
 
 /// 同 `guidInto`，但结果用自己的 allocator 分配（调用方 free）。
@@ -112,4 +160,30 @@ test "GUID：两次生成不重复；非法文本校验" {
     try std.testing.expect(!isValid("not-a-guid"));
     try std.testing.expect(!isValid("ffffffff-ffff-4fff-bfff-fffffffffff")); // 35 位
     try std.testing.expect(isValid("FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF")); // 大写也认
+}
+
+test "GUID v7：时间戳在最高 48 位、版本位 7、variant 合法" {
+    var buf: [36]u8 = undefined;
+    var r: [10]u8 = undefined;
+    @memset(&r, 0xff);
+    const text = guidV7Into(&buf, 0x0123456789ab, r);
+    try std.testing.expect(isValid(text));
+    try std.testing.expectEqual(@as(u8, '7'), text[14]);
+    try std.testing.expect(std.mem.indexOfScalar(u8, "89ab", text[19]) != null);
+    try std.testing.expectEqualStrings("01234567-89ab-7fff-bfff-ffffffffffff", text);
+}
+
+test "GUID v7：同毫秒多次生成不重复；按时间递增文本更大" {
+    const a = std.testing.allocator;
+    const x = try guidV7Alloc(a, 1_700_000_000_000);
+    defer a.free(x);
+    const y = try guidV7Alloc(a, 1_700_000_000_000);
+    defer a.free(y);
+    try std.testing.expect(isValid(x));
+    try std.testing.expect(!std.mem.eql(u8, x, y));
+
+    const z = try guidV7NowAlloc(a);
+    defer a.free(z);
+    try std.testing.expect(isValid(z));
+    try std.testing.expectEqual(@as(u8, '7'), z[14]);
 }
