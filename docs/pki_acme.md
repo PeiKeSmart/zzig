@@ -15,7 +15,7 @@
 | `pki.keyvault` | 私钥静态加密（AES-256-GCM，AAD 防调包） | `keyvault.sealWithNonce` / `seal` / `open`；`keyToHexAlloc` / `keyFromHex` |
 | `pki.renewal` | 续期判定 + 下次唤醒时刻 | `renewal.evaluate` / `dueAt` / `sleepSeconds` / `retryDelay` / `nextWakeAt` / `nextSleepSeconds`（多张证书取最小窗口） |
 | `pki.acme` | ACME v2 客户端（传输层可注入） | `acme.Client.init` / `ensureDirectory` / `newAccount` / `newOrder` / `getAuthorization` / `respondChallenge` / `finalizeOrder` / `getOrder` / `downloadCertificate` / `revokeCertificate` |
-| `pki.http_transport` | `acme.Transport` 的生产实现（`std.http.Client` + TLS，**读 Replay-Nonce / Location 响应头**） | `http_transport.HttpTransport.init(io, backing, .{})` → `.transport()` |
+| `pki.http_transport` | `acme.Transport` 的生产实现（**自建最小 HTTPS/1.1 客户端** + **逐地址回退**，读 `Replay-Nonce` / `Location` 响应头） | `http_transport.HttpTransport.init(io, backing, .{})` → `.transport()` |
 | `pki.testutil` | 测试夹具：自签证书 DER（仅测试用） | `testutil.selfSignedCert` / `testKeyPair` |
 
 ## 最小示例（ACME 签发，脚本化假服务见 `src/pki/acme.zig` 的测试）
@@ -47,10 +47,14 @@ const chain_pem = try client.downloadCertificate(done.certificate_url);
 - **nonce**：每次响应都吃 `Replay-Nonce`；`badNonce` 自动重试一次。
 - **轮询不要在库里做**：`getOrder` / `getAuthorization` 只查一次，节奏与上限由调度器控制（禁止阻塞）。
 - **`ArenaAllocator` 按值拷贝早于分配 = 泄漏**：`acme.Client.init` 已按「先落地再分配」写。
-- **`http_transport` 的单测只能静态校验（2027-01-01 实测）**：在 Windows + Zig 0.17.1 上，
-  「进程内起本机 TCP/HTTP 服务端 + `std.http.Client` 打过去」会挂死（服务端 accept 后读不到字节；
-  换 `std.testing.io` / 独立 `Threaded` / 共用 `Threaded` 都一样）；而同一个服务端用**裸 socket** 客户端是通的
-  （同 `zzig` 的 `http/server.zig` 测试写法）。所以 HTTP 往返要接**真实 ACME 端点**验证，不要在单测里起回环。
+- **`http_transport` 不走 `std.http.Client`（2027-01-01 修正）**：改为自建最小 HTTPS/1.1（`zzig.tls_client` + 手写请求头/解析），
+  并对 DNS 解析出的地址**逐个**做 TCP+TLS 握手、失败换下一个（`HttpTransport.call` → `resolve` → `tryAddress`）。
+  只支持 `https://`；`Connection: close` 每请求一条连接；正文支持 `Content-Length` / `chunked` / 读到 EOF，`HEAD` 无体；
+  不跟重定向、不压缩、正文上限 `Options.max_body_bytes`（超限 `error.AcmeResponseTooLarge`）；库内不设超时（节奏由调度层控）。
+- **`http_transport` 的单测只测纯函数（`buildRequestHead` / `parseResponse` / `parseHeadMeta`）**：在 Windows + Zig 0.17.1 上，
+  「进程内起本机 TCP/HTTP 服务端 + HTTP 客户端打过去」会挂死（服务端 accept 后读不到字节；
+  换 `std.testing.io` / 独立 `Threaded` / 共用 `Threaded` 都一样）；而同一个服务端用**裸 socket** 客户端是通的。
+  所以 HTTP 往返要接**真实 ACME 端点**验证，不要在单测里起回环。
 - **调度用 `renewal.nextSleepSeconds`**：多张证书取最小窗口（已进窗口/已过期 → 0），空列表 → `null`（不安排唤醒）；
   期间不扫描、不读盘。
 
@@ -66,6 +70,11 @@ const chain_pem = try client.downloadCertificate(done.certificate_url);
   本机网络下 LE 的 7 个 IPv4 边缘地址里有 6 个是坏的（`curl --resolve <ip>` 打它们也是 000，回 alert），
   抢到坏 IP 就 `handshake_failure`。**不是 `std.crypto.tls` 与 LE 不兼容**（去掉 ML-KEM、加 ECDSA 套件都无效；直连好 IP 直接成功）。
 - 结论：`pki.http_transport` / `zzig.Http` / `zzig.tls_cert.probe` 都受此影响（都是 `HostName.connect`）。
-  修复方向：自己做地址回退（逐地址 TCP+TLS 握手，失败换下一个），而不是用 `std.http.Client` 的地址选择。
+- **已修复（2027-01-01）**：`pki.http_transport` 改成自建 HTTPS/1.1 + **逐地址回退**后，
+  `zig build acme-probe`（`Pek.Certificate`）打 LE staging：
+  `OK directory`（`newNonce` / `newAccount` / `newOrder` 三个 URL 都解析出来）→ `OK newAccount`，
+  `kid=https://acme-staging-v02.api.letsencrypt.org/acme/acct/404014604`，**退出码 0**。
+  实测耗时：整个 `zig build acme-probe`（含编译检查 + 3 次 HTTPS 往返 + 一轮坏 IP 回退）**6331 ms**。
+  剩下的 `zzig.Http` / `zzig.tls_cert.probe` 仍走 `HostName.connect`（本次未改，属另一处待办）。
 - 探测/诊断工具（在 `Pek.Certificate` 仓库）：`zig build acme-probe`（默认 LE staging，`ACME_DIRECTORY=<url>` 可换）、
   `zig build dump-hello`（不联网，打印 ClientHello 结构，`ACME_HOST` 可改 SNI）。
