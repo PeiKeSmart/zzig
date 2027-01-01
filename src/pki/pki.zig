@@ -15,6 +15,10 @@ pub const csr = @import("csr.zig");
 pub const keyvault = @import("keyvault.zig");
 pub const renewal = @import("renewal.zig");
 pub const acme = @import("acme.zig");
+/// `acme.Transport` 的生产实现（`std.http.Client` + TLS，读 Replay-Nonce / Location 响应头）。
+pub const http_transport = @import("http_transport.zig");
+/// 测试夹具（自签证书生成器）：给消费方的单测/回归做「证书字符串」用，不参与运行期。
+pub const testutil = @import("testutil.zig");
 
 test {
     _ = der;
@@ -25,4 +29,5 @@ test {
     _ = keyvault;
     _ = renewal;
     _ = acme;
+    _ = http_transport;
 }

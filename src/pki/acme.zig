@@ -55,7 +55,7 @@ pub const Status = enum { pending, ready, processing, valid, invalid, revoked, e
 fn parseStatus(s: []const u8) Status {
     const info = @typeInfo(Status).@"enum";
     inline for (info.field_names, info.field_values) |name, value| {
-        if (std.mem.eql(u8, s, name)) return @enumFromInt(value);
+        if (std.mem.eql(u8, s, name)) return @fromBackingInt(@intCast(value));
     }
     return .unknown;
 }

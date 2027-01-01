@@ -50,6 +50,26 @@ pub fn retryDelay(failures: u32, policy: Policy) u64 {
     return @min(d, policy.retry_max_secs);
 }
 
+/// 一批证书里，下一次必须醒来处理的时刻（epoch 秒）；空列表返回 `null`（不安排唤醒）。
+///
+/// 口径：已经进窗口 / 已过期的证书 `dueAt <= now`，下次唤醒就是「立刻」（返回 `now`）；
+/// 否则取最小的 `dueAt`。调度器拿这个值去设定时器，**期间不扫描、不读盘**。
+pub fn nextWakeAt(not_afters: []const u64, now: u64, policy: Policy) ?u64 {
+    var best: ?u64 = null;
+    for (not_afters) |na| {
+        const due = dueAt(na, policy);
+        const wake = if (due <= now) now else due;
+        if (best == null or wake < best.?) best = wake;
+    }
+    return best;
+}
+
+/// `nextWakeAt` 的秒数形式（`null` = 没有证书需要安排；`0` = 现在就该干）。
+pub fn nextSleepSeconds(not_afters: []const u64, now: u64, policy: Policy) ?u64 {
+    const wake = nextWakeAt(not_afters, now, policy) orelse return null;
+    return wake - now;
+}
+
 test "renewal: 30 天窗口边界" {
     const p: Policy = .{};
     const not_after: u64 = 1_800_000_000;
@@ -92,4 +112,29 @@ test "renewal: 失败退避 1h 起翻倍、上限 24h" {
     try std.testing.expectEqual(@as(u64, 57600), retryDelay(5, p)); // 16h
     try std.testing.expectEqual(@as(u64, 24 * 3600), retryDelay(6, p)); // 32h → 封顶 24h
     try std.testing.expectEqual(@as(u64, 24 * 3600), retryDelay(50, p));
+}
+
+test "renewal: nextWakeAt 取最小到期窗口（多张证书）" {
+    const p: Policy = .{};
+    const now: u64 = 1_800_000_000;
+
+    // 空列表 → 不安排唤醒
+    try std.testing.expect(nextWakeAt(&.{}, now, p) == null);
+    try std.testing.expect(nextSleepSeconds(&.{}, now, p) == null);
+
+    // 三张都还早：取最早进入窗口的那张
+    const soon: u64 = now + 40 * DAY; // 10 天后进窗口
+    const later: u64 = now + 80 * DAY; // 50 天后进窗口
+    const latest: u64 = now + 100 * DAY;
+    try std.testing.expectEqual(soon - 30 * DAY, nextWakeAt(&.{ later, latest, soon }, now, p).?);
+    try std.testing.expectEqual(@as(u64, 10 * DAY), nextSleepSeconds(&.{ later, latest, soon }, now, p).?);
+
+    // 有一张已经进窗口 → 立刻（now）
+    const due_now: u64 = now + 5 * DAY;
+    try std.testing.expectEqual(now, nextWakeAt(&.{ later, due_now }, now, p).?);
+    try std.testing.expectEqual(@as(u64, 0), nextSleepSeconds(&.{ later, due_now }, now, p).?);
+
+    // 有一张已经过期 → 也是立刻
+    const expired: u64 = now - DAY;
+    try std.testing.expectEqual(now, nextWakeAt(&.{ later, expired }, now, p).?);
 }

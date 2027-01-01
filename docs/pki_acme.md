@@ -13,8 +13,9 @@
 | `pki.jws` | JWK（EC P-256）指纹 + ES256 扁平 JWS | `jws.Jwk.fromPublicKey` / `thumbprint`；`jws.signFlattened` |
 | `pki.csr` | PKCS#10 CSR（ECDSA P-256 + SAN） | `csr.buildDer` / `buildPem` |
 | `pki.keyvault` | 私钥静态加密（AES-256-GCM，AAD 防调包） | `keyvault.sealWithNonce` / `seal` / `open`；`keyToHexAlloc` / `keyFromHex` |
-| `pki.renewal` | 续期判定 + 下次唤醒时刻 | `renewal.evaluate` / `dueAt` / `sleepSeconds` / `retryDelay` |
+| `pki.renewal` | 续期判定 + 下次唤醒时刻 | `renewal.evaluate` / `dueAt` / `sleepSeconds` / `retryDelay` / `nextWakeAt` / `nextSleepSeconds`（多张证书取最小窗口） |
 | `pki.acme` | ACME v2 客户端（传输层可注入） | `acme.Client.init` / `ensureDirectory` / `newAccount` / `newOrder` / `getAuthorization` / `respondChallenge` / `finalizeOrder` / `getOrder` / `downloadCertificate` / `revokeCertificate` |
+| `pki.http_transport` | `acme.Transport` 的生产实现（`std.http.Client` + TLS，**读 Replay-Nonce / Location 响应头**） | `http_transport.HttpTransport.init(io, backing, .{})` → `.transport()` |
 | `pki.testutil` | 测试夹具：自签证书 DER（仅测试用） | `testutil.selfSignedCert` / `testKeyPair` |
 
 ## 最小示例（ACME 签发，脚本化假服务见 `src/pki/acme.zig` 的测试）
@@ -40,10 +41,15 @@ const chain_pem = try client.downloadCertificate(done.certificate_url);
 ```
 
 ## 口径（踩过的坑）
-
 - **签名**：ES256 是 `r‖s` 64 字节（不是 DER）；`jws.signFlattened` 已处理。
 - **JWK 指纹**：RFC 7638 规范 JSON 键序固定 `crv,kty,x,y`，顺序变了指纹就变。
 - **POST-as-GET**：ACME 查资源必须 POST 且 payload 为 `""`（不是 GET）。
 - **nonce**：每次响应都吃 `Replay-Nonce`；`badNonce` 自动重试一次。
 - **轮询不要在库里做**：`getOrder` / `getAuthorization` 只查一次，节奏与上限由调度器控制（禁止阻塞）。
 - **`ArenaAllocator` 按值拷贝早于分配 = 泄漏**：`acme.Client.init` 已按「先落地再分配」写。
+- **`http_transport` 的单测只能静态校验（2027-01-01 实测）**：在 Windows + Zig 0.17.1 上，
+  「进程内起本机 TCP/HTTP 服务端 + `std.http.Client` 打过去」会挂死（服务端 accept 后读不到字节；
+  换 `std.testing.io` / 独立 `Threaded` / 共用 `Threaded` 都一样）；而同一个服务端用**裸 socket** 客户端是通的
+  （同 `zzig` 的 `http/server.zig` 测试写法）。所以 HTTP 往返要接**真实 ACME 端点**验证，不要在单测里起回环。
+- **调度用 `renewal.nextSleepSeconds`**：多张证书取最小窗口（已进窗口/已过期 → 0），空列表 → `null`（不安排唤醒）；
+  期间不扫描、不读盘。
