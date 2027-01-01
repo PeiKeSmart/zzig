@@ -21,9 +21,20 @@ const std = @import("std");
 const Md5 = std.crypto.hash.Md5;
 const HmacSha1 = std.crypto.auth.hmac.HmacSha1;
 const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
+const argon2 = std.crypto.pwhash.argon2;
 const b64 = std.base64.standard;
 
 pub const Algorithm = enum { md5, sha1, sha512, md5_sha1, md5_sha512 };
+
+/// 强散列前缀（Argon2id，PHC 字符串）：`$argon2id$v=19$m=19456,t=2,p=1$<盐b64>$<散列b64>`。
+/// 与 `$算法$盐$散列`（C#/Rust 互通的老格式）互不冲突：前缀不同、段数不同。
+/// **新口令一律用它**（2027-01-01，安全加固）；老的 `md5+sha1` 等仍能验证，登录成功即升级（`verifyAndUpgradeStrong`）。
+/// 长度：PHC 编码约 98 字节（列宽 128 装得下）。
+pub const STRONG_PREFIX = "$argon2id$";
+/// OWASP 推荐参数（Argon2id，t=2，m=19 MiB，p=1）。
+pub const STRONG_PARAMS = argon2.Params.owasp_2id;
+/// 强散列字符串缓冲上限（PHC 编码最长约 100 字节；留余量）。
+pub const STRONG_MAX_LEN: usize = 128;
 
 /// 默认算法（同 C# `SaltPasswordProvider` 缺省 / `dhrust::sign::password` 的 `DEFAULT_ALGORITHM`）。
 pub const DEFAULT_ALGORITHM: Algorithm = .sha512;
@@ -267,11 +278,49 @@ pub fn algorithmOf(stored_raw: []const u8) ?[]const u8 {
 }
 
 /// 该散列是否建议升级为 `alg`（旧式、结构异常、或算法与目标不同）。
+/// ★ 已是强散列（Argon2id）的**绝不回退**到老算法（避免调用方用 `md5+sha1` 目标把它降级）。
 pub fn needsUpgrade(stored_raw: []const u8, alg: Algorithm) bool {
     const stored = trimText(stored_raw);
     if (stored.len == 0) return true;
+    if (isStrongHash(stored)) return false;
     const got = algorithmOf(stored) orelse return true;
     return !std.ascii.eqlIgnoreCase(got, nameOf(alg));
+}
+
+// ———————————————— 强散列（Argon2id，安全加固） ————————————————
+
+/// 是不是强散列（Argon2id PHC 字符串）。
+pub fn isStrongHash(stored_raw: []const u8) bool {
+    return std.mem.startsWith(u8, trimText(stored_raw), STRONG_PREFIX);
+}
+
+/// 生成 Argon2id 强散列（调用方负责 `free`）。**所有新口令都用它**。
+pub fn hashStrong(allocator: std.mem.Allocator, io: std.Io, password: []const u8) ![]u8 {
+    var buf: [STRONG_MAX_LEN]u8 = undefined;
+    const s = try argon2.strHash(password, .{
+        .allocator = allocator,
+        .params = STRONG_PARAMS,
+        .mode = .argon2id,
+    }, &buf, io);
+    return allocator.dupe(u8, s);
+}
+
+/// 校验口令（强散列 + 老格式都支持）。`io` 只有 argon2id 分支会用到。
+pub fn verifyWithIo(allocator: std.mem.Allocator, io: std.Io, password: []const u8, stored_raw: []const u8) bool {
+    const stored = trimText(stored_raw);
+    if (stored.len == 0) return false;
+    if (isStrongHash(stored)) {
+        argon2.strVerify(stored, password, .{ .allocator = allocator }, io) catch return false;
+        return true;
+    }
+    return verify(allocator, password, stored);
+}
+
+/// 校验 + 需要时升级到 Argon2id（登录成功后把 `upgraded` 写回库；非强散列回 `null` 表示已是强散列）。
+pub fn verifyAndUpgradeStrong(allocator: std.mem.Allocator, io: std.Io, password: []const u8, stored_raw: []const u8) !VerifyResult {
+    if (!verifyWithIo(allocator, io, password, stored_raw)) return .{ .ok = false };
+    if (!isStrongHash(stored_raw)) return .{ .ok = true, .upgraded = try hashStrong(allocator, io, password) };
+    return .{ .ok = true };
 }
 
 pub const VerifyResult = struct {
@@ -327,6 +376,36 @@ test "golden: md5+sha1 (default)" {
     const body = try computeBody(testing.allocator, .md5_sha1, GOLDEN_PASS, GOLDEN_SALT);
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("FAXHeXyCpOSOPugOqcHia+ZVMOw=", body);
+}
+
+test "strong: Argon2id 生成/校验，且不被 legacy 目标降级" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const h = try hashStrong(a, io, GOLDEN_PASS);
+    defer a.free(h);
+    try testing.expect(isStrongHash(h));
+    try testing.expect(std.mem.startsWith(u8, h, STRONG_PREFIX));
+    try testing.expect(h.len <= STRONG_MAX_LEN);
+    try testing.expect(verifyWithIo(a, io, GOLDEN_PASS, h));
+    try testing.expect(!verifyWithIo(a, io, "wrong-password", h));
+    // 已是强散列 → 任何 legacy 目标都不应再「升级」（否则会把 argon2id 降级回 md5+sha1）
+    try testing.expect(!needsUpgrade(h, .md5_sha1));
+    try testing.expect(!needsUpgrade(h, .sha512));
+    // verifyAndUpgradeStrong：强散列不再给新值；老散列给新值且新值能验通过
+    const vr1 = try verifyAndUpgradeStrong(a, io, GOLDEN_PASS, h);
+    try testing.expect(vr1.ok and vr1.upgraded == null);
+    const legacy = try hashWithSalt(a, .md5_sha1, GOLDEN_PASS, GOLDEN_SALT);
+    defer a.free(legacy);
+    const vr2 = try verifyAndUpgradeStrong(a, io, GOLDEN_PASS, legacy);
+    try testing.expect(vr2.ok);
+    try testing.expect(vr2.upgraded != null);
+    if (vr2.upgraded) |nh| {
+        defer a.free(nh);
+        try testing.expect(isStrongHash(nh));
+        try testing.expect(verifyWithIo(a, io, GOLDEN_PASS, nh));
+    }
+    // 老格式仍能验（兼容）
+    try testing.expect(verify(a, GOLDEN_PASS, legacy));
 }
 
 test "golden: md5+sha512" {
