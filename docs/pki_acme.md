@@ -53,3 +53,14 @@ const chain_pem = try client.downloadCertificate(done.certificate_url);
   （同 `zzig` 的 `http/server.zig` 测试写法）。所以 HTTP 往返要接**真实 ACME 端点**验证，不要在单测里起回环。
 - **调度用 `renewal.nextSleepSeconds`**：多张证书取最小窗口（已进窗口/已过期 → 0），空列表 → `null`（不安排唤醒）；
   期间不扫描、不读盘。
+
+## 真实端点实测（2027-01-01）
+
+| 端点 | 结果 |
+|---|---|
+| `https://acme.zerossl.com/v2/DV90` | ✅ `ensureDirectory` 解析成功；`newAccount` 收到 HTTP 400 `urn:ietf:params:acme:error:externalAccountRequired`（ZeroSSL 要 EAB，业务要求）→ 证明 **HTTPS 往返 / 响应头 / JWS POST 都通** |
+| `https://acme-staging-v02.api.letsencrypt.org/directory` / `acme-v02…` / `letsencrypt.org` | ❌ `TlsAlert`：`fatal handshake_failure`（`std.crypto.tls` 客户端与 letsencrypt.org 不兼容；同机 `curl` 能通，200） |
+| 对照（同机、同一 TLS 客户端） | `www.cloudflare.com` / `go.dev` / `github.com` / `www.baidu.com` / `acme.zerossl.com` 握手都成功 |
+
+- 结论：`http_transport` 在真实 HTTPS 下可用；**用 Let's Encrypt 当 CA 之前，得先解决 `std.crypto.tls` 与 letsencrypt.org 的 `handshake_failure`**（待查）。
+- 探测命令（在 `Pek.Certificate` 仓库）：`zig build acme-probe`（默认 LE staging；`ACME_DIRECTORY=<url>` 可换端点）。

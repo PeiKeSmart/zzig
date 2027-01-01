@@ -101,7 +101,7 @@ pub const HttpTransport = struct {
         errdefer a.free(body_bytes);
 
         return .{
-            .status = @intFromEnum(resp.head.status),
+            .status = @backingInt(resp.head.status),
             .body = body_bytes,
             .headers = try headers.toOwnedSlice(a),
         };
