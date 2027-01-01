@@ -217,6 +217,10 @@ pub const rolling = @import("crypto/rolling_code.zig");
 /// HCS30x 载荷层（明文 fix / 32 位跳码 / 判别位 / 计数器的拆分合并；不含 RF 时序与位序）
 pub const hcs30x = @import("crypto/hcs30x.zig");
 
+/// PKI / ACME 公共件（DER / PEM / X.509 / JWS(ES256) / CSR / 私钥加密 / 续期判定 / ACME v2 客户端）
+/// 来源：Pek.Certificate `src/*`（2027-01-01 下沉到公共库）；项目里不要再写第二份。
+pub const pki = @import("pki/pki.zig");
+
 /// QR 码生成（纯 Zig，零依赖：容量选版 / 掩码 / SVG 渲染）
 pub const qr = @import("image/qr.zig");
 /// Data Matrix 生成（复用 `qr.Matrix` 与同一套 SVG 渲染口径）
@@ -582,4 +586,5 @@ test {
     _ = @import("number/decimal.zig");
     _ = @import("time/datetime.zig");
     _ = @import("staragent.zig"); // 星尘配置解析 / 回环明文放行（漏了这里则其单测从不执行）
+    _ = @import("pki/pki.zig"); // 证书 / CSR / JWS / ACME（2027-01-01 从 Pek.Certificate 下沉）
 }
