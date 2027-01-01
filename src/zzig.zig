@@ -194,6 +194,9 @@ pub const rmb = @import("text/rmb.zig");
 /// 汉字转拼音（**显示口径**，EzPinyin 兼容：小写 + 词组消歧；拼音码请用 `zcode.pinyin`）
 pub const pinyin = @import("text/pinyin.zig");
 
+/// 联系方式类文本：手机号 / 邮箱校验与脱敏（账号体系通用件）
+pub const contact = @import("text/contact.zig");
+
 /// 哈希小工具（SHA-256 十六进制、常量时间比较）
 pub const hash = @import("crypto/hash_util.zig");
 
@@ -573,6 +576,7 @@ test {
     _ = @import("threading/jobs.zig");
     _ = @import("text/rmb.zig");
     _ = @import("text/pinyin.zig");
+    _ = @import("text/contact.zig");
     _ = @import("wecom/wecom.zig");
     _ = @import("office/xlsx.zig");
     _ = @import("number/decimal.zig");
