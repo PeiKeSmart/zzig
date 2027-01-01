@@ -75,6 +75,9 @@ const chain_pem = try client.downloadCertificate(done.certificate_url);
   `OK directory`（`newNonce` / `newAccount` / `newOrder` 三个 URL 都解析出来）→ `OK newAccount`，
   `kid=https://acme-staging-v02.api.letsencrypt.org/acme/acct/404014604`，**退出码 0**。
   实测耗时：整个 `zig build acme-probe`（含编译检查 + 3 次 HTTPS 往返 + 一轮坏 IP 回退）**6331 ms**。
-  剩下的 `zzig.Http` / `zzig.tls_cert.probe` 仍走 `HostName.connect`（本次未改，属另一处待办）。
+- **逐地址回退已下沉公共层（2027-01-01）**：`net.connect.listAddresses`（IP 字面量直连 / 域名 `HostName.lookup` 拿全量）
+  与 `net.connect.connectFallback`（逐个地址 TCP，第一个连上的返回）；`pki.http_transport` 与 `net.tls_cert.probe` 都改用它。
+  `tls_cert.probe` 的实测：修前打 LE staging 是 `TlsAlert handshake_failure`，修后 `tls_cert.probe OK`。
+  仍走 `HostName.connect` 的只剩 `zzig.Http`（包着 `std.http.Client`，未改）。
 - 探测/诊断工具（在 `Pek.Certificate` 仓库）：`zig build acme-probe`（默认 LE staging，`ACME_DIRECTORY=<url>` 可换）、
   `zig build dump-hello`（不联网，打印 ClientHello 结构，`ACME_HOST` 可改 SNI）。

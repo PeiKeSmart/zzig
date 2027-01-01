@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const tls_client = @import("../db/tls_client.zig");
-const tcp = @import("../db/tcp.zig");
+const net_connect = @import("connect.zig");
 const compat = @import("../compat.zig");
 
 /// 叶子证书 DER 上限（实测常见 700~2500 字节；超过直接报 `error.CertTooLarge`）。
@@ -102,7 +102,9 @@ fn worker(io: std.Io, host: []const u8, port: u16, slot: *ProbeSlot) void {
 }
 
 fn handshake(io: std.Io, host: []const u8, port: u16, slot: *ProbeSlot) !void {
-    var stream = try tcp.connect(io, host, port);
+    // ★ 逐地址回退：`HostName.connect` 并发连所有地址、交最先 TCP 连上的，
+    //   在「部分边缘 IP 不可用」的网络里会抢到坏 IP（2027-01-01 实测 Let's Encrypt，见 `docs/pki_acme.md`）
+    var stream = try net_connect.connectFallback(io, std.heap.page_allocator, host, port);
     defer stream.close(io);
 
     // 线程内自有分配：不用调用方的 arena（worker 跑在别的线程上，arena 非线程安全）

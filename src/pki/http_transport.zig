@@ -16,6 +16,7 @@
 const std = @import("std");
 const acme = @import("acme.zig");
 const tls_client = @import("../db/tls_client.zig");
+const net_connect = @import("../net/connect.zig");
 
 pub const Options = struct {
     user_agent: []const u8 = "zzig.pki/1.0 (ACME client)",
@@ -54,10 +55,10 @@ pub const HttpTransport = struct {
         const host = (uri.host orelse return error.InvalidUrl).percent_encoded;
         const port: u16 = uri.port orelse 443;
 
-        // ① 解析全部地址（A/AAAA；IP 字面量直接一条）
+        // ① 解析全部地址（A/AAAA；IP 字面量直接一条）—— 序列化逻辑下沉在 `net.connect.listAddresses`
         var addrs: std.ArrayList(std.Io.net.IpAddress) = .empty;
         defer addrs.deinit(self.backing);
-        self.resolve(host, port, &addrs) catch |e| {
+        net_connect.listAddresses(self.io, self.backing, host, port, &addrs) catch |e| {
             self.last_error = std.fmt.allocPrint(self.backing, "解析 {s} 失败：{s}", .{ host, @errorName(e) }) catch "解析主机失败";
             return e;
         };
@@ -87,26 +88,7 @@ pub const HttpTransport = struct {
     }
 
     /// 解析主机名 → 地址列表（用 `HostName.lookup` 拿全量，不用 `HostName.connect` 的「抢跑」）。
-    fn resolve(self: *HttpTransport, host: []const u8, port: u16, out: *std.ArrayList(std.Io.net.IpAddress)) !void {
-        if (std.Io.net.IpAddress.resolve(self.io, host, port)) |ip| {
-            try out.append(self.backing, ip);
-            return;
-        } else |_| {}
-
-        const hn = try std.Io.net.HostName.init(host);
-        var buf: [32]std.Io.net.HostName.LookupResult = undefined;
-        var q: std.Io.Queue(std.Io.net.HostName.LookupResult) = .init(&buf);
-        var cname_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        try std.Io.net.HostName.lookup(hn, self.io, &q, .{ .port = port, .canonical_name_buffer = &cname_buf });
-        while (q.getOne(self.io)) |r| {
-            switch (r) {
-                .address => |addr| try out.append(self.backing, addr),
-                .canonical_name => {},
-            }
-        } else |_| {}
-        if (out.items.len == 0) return error.UnknownHostName;
-    }
-
+    /// 具体实现在 `net.connect.listAddresses`（`net.tls_cert` 也用同一份）。
     fn ensureCaBundle(self: *HttpTransport) !void {
         if (self.ca_loaded) return;
         var bundle: std.crypto.Certificate.Bundle = .empty;
