@@ -59,8 +59,13 @@ const chain_pem = try client.downloadCertificate(done.certificate_url);
 | 端点 | 结果 |
 |---|---|
 | `https://acme.zerossl.com/v2/DV90` | ✅ `ensureDirectory` 解析成功；`newAccount` 收到 HTTP 400 `urn:ietf:params:acme:error:externalAccountRequired`（ZeroSSL 要 EAB，业务要求）→ 证明 **HTTPS 往返 / 响应头 / JWS POST 都通** |
-| `https://acme-staging-v02.api.letsencrypt.org/directory` / `acme-v02…` / `letsencrypt.org` | ❌ `TlsAlert`：`fatal handshake_failure`（`std.crypto.tls` 客户端与 letsencrypt.org 不兼容；同机 `curl` 能通，200） |
-| 对照（同机、同一 TLS 客户端） | `www.cloudflare.com` / `go.dev` / `github.com` / `www.baidu.com` / `acme.zerossl.com` 握手都成功 |
+| `https://acme-staging-v02.api.letsencrypt.org/directory`（**直连好 IP** `172.65.46.172` 或 IPv6） | ✅ TLS 握手成功（未改的 std TLS 客户端） |
+| 同上端点走 **`HostName.connect`**（`std.http.Client` 内部就用它） | ❌ 多数时候 `TlsAlert fatal handshake_failure` |
 
-- 结论：`http_transport` 在真实 HTTPS 下可用；**用 Let's Encrypt 当 CA 之前，得先解决 `std.crypto.tls` 与 letsencrypt.org 的 `handshake_failure`**（待查）。
-- 探测命令（在 `Pek.Certificate` 仓库）：`zig build acme-probe`（默认 LE staging；`ACME_DIRECTORY=<url>` 可换端点）。
+- **根因（2027-01-01 实测）**：`HostName.connect` 会把 DNS 解析出的**所有地址并发连一遍**，交出最先 TCP 连上的那个；
+  本机网络下 LE 的 7 个 IPv4 边缘地址里有 6 个是坏的（`curl --resolve <ip>` 打它们也是 000，回 alert），
+  抢到坏 IP 就 `handshake_failure`。**不是 `std.crypto.tls` 与 LE 不兼容**（去掉 ML-KEM、加 ECDSA 套件都无效；直连好 IP 直接成功）。
+- 结论：`pki.http_transport` / `zzig.Http` / `zzig.tls_cert.probe` 都受此影响（都是 `HostName.connect`）。
+  修复方向：自己做地址回退（逐地址 TCP+TLS 握手，失败换下一个），而不是用 `std.http.Client` 的地址选择。
+- 探测/诊断工具（在 `Pek.Certificate` 仓库）：`zig build acme-probe`（默认 LE staging，`ACME_DIRECTORY=<url>` 可换）、
+  `zig build dump-hello`（不联网，打印 ClientHello 结构，`ACME_HOST` 可改 SNI）。
