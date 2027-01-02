@@ -312,7 +312,7 @@ pub const Scheduler = struct {
         const self = try gpa.create(Scheduler);
         errdefer gpa.destroy(self);
         self.* = .{ .io = io, .alloc = gpa, .name = name };
-        self.thread = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, loop, .{self});
+        self.thread = try std.Thread.spawn(.{ .stack_size = compat.thread_stack_size }, loop, .{self});
         return self;
     }
 

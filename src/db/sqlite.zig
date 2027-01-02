@@ -10,6 +10,7 @@
 //! `step()` 期间始终存活，无需 SQLite 复制，省一次内存分配。
 
 const std = @import("std");
+const dyn_mod = @import("../dyn.zig");
 const Value = @import("value.zig").Value;
 
 pub const sqlite_ok: c_int = 0;
@@ -45,47 +46,23 @@ const sqlite_text: c_int = 3;
 const sqlite_blob: c_int = 4;
 const sqlite_null: c_int = 5;
 
-/// Win32 动态加载（Zig 0.17 的 `std.DynLib` **不支持 Windows**，只有 linux/mac/BSD 分支）。
+/// 动态库句柄：**复用 `zzig.dyn`**（Windows `LoadLibraryA` / 其它平台 `std.DynLib`）。
 ///
-/// **必须条件编译**：`extern "kernel32"` 如果在 Linux 上被声明，会报
-/// “dependency on dynamic library 'kernel32' requires enabling Position Independent Code”。
-const win = if (@import("builtin").os.tag == .windows) struct {
-    extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
-    extern "kernel32" fn GetProcAddress(hModule: ?*anyopaque, lpProcName: [*:0]const u8) callconv(.winapi) ?*const anyopaque;
-    extern "kernel32" fn FreeLibrary(hLibModule: ?*anyopaque) callconv(.winapi) i32;
-} else struct {};
-
-const ModuleHandle = struct {
-    handle: ?*anyopaque,
-
-    pub fn lookup(self: ModuleHandle, comptime T: type, name: [:0]const u8) ?T {
-        if (@import("builtin").os.tag != .windows) return null;
-        const proc = win.GetProcAddress(self.handle, name.ptr) orelse return null;
-        return @ptrFromInt(@intFromPtr(proc));
-    }
-};
+/// 以前这里是「Windows-only」的自写版本：候选路径里明明列了 `libsqlite3.so.0`，但
+/// `loadModule` 在非 Windows 直接 `return null` → **Linux 上永远 `SqliteNotAvailable`**（2027-01-02 WSL 实测）。
+/// 现在统一走 `dyn.zig`，两边只有一处实现。
+const ModuleHandle = dyn_mod.Module;
 
 /// 「静态链接版」函数表用的空句柄（见 `registerStatic`）。
-pub const no_module: ModuleHandle = .{ .handle = null };
+pub const no_module: ModuleHandle = .{};
 
 fn loadModule(path: []const u8) ?ModuleHandle {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .windows) return null;
-    var buf: [1024]u8 = undefined;
-    if (path.len >= buf.len) return null;
-    @memcpy(buf[0..path.len], path);
-    buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(&buf);
-    const handle = win.LoadLibraryA(path_z) orelse return null;
-    return .{ .handle = handle };
+    // 句柄要跟进程同寿（`Lib.load` 里是进程级共享状态）→ 用 page_allocator，不依附调用方的 arena。
+    return dyn_mod.load(std.heap.page_allocator, path);
 }
 
 fn closeModule(m: ModuleHandle) void {
-    // 写成 `if (windows) { ... }` 而不是「先 return」：Zig 只对 **comptime 命中的分支**
-    // 做语义分析，`if (cond) return;` 后面的语句照样会被分析（Linux 上 `win` 是空 struct）。
-    if (@import("builtin").os.tag == .windows) {
-        if (m.handle) |h| _ = win.FreeLibrary(h);
-    }
+    m.close(std.heap.page_allocator);
 }
 
 /// 动态加载得到的函数表。

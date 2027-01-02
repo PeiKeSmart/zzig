@@ -113,7 +113,7 @@ pub fn startAsync(capacity: usize) !usize {
     q.* = try mpmc.MPMCQueue(PendingLine).init(queue_alloc, cap);
 
     worker_stop.store(false, .release);
-    const t = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, workerLoop, .{q}) catch |e| {
+    const t = std.Thread.spawn(.{ .stack_size = compat.thread_stack_size }, workerLoop, .{q}) catch |e| {
         q.deinit(queue_alloc);
         queue_alloc.destroy(q);
         return e;
@@ -871,7 +871,7 @@ pub fn startAutoReload(interval_ms: usize) void {
     const interval = if (interval_ms == 0) default_reload_interval_ms else interval_ms;
     reload_stop.store(false, .release);
     reload_thread = std.Thread.spawn(
-        .{ .stack_size = 128 * 1024 },
+        .{ .stack_size = compat.thread_stack_size },
         reloadLoop,
         .{interval},
     ) catch |e| {

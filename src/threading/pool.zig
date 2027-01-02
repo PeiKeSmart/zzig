@@ -74,7 +74,7 @@ pub const Task = struct {
     ctx: *anyopaque,
 };
 
-const worker_stack_size = 256 * 1024;
+const worker_stack_size = compat.worker_thread_stack_size;
 
 pub const Options = struct {
     /// 常驻 worker 数（0 = 不常驻，全按需扩容）

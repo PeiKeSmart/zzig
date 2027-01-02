@@ -1,6 +1,16 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+/// 线程栈尺寸（`std.Thread.spawn(.{ .stack_size = … })` 统一用它）。
+///
+/// **Linux/glibc 上用 1 MiB**：2027-01-02 WSL 实测 —— 128 KiB / 256 KiB 的栈让 `pthread_create`
+/// 返回 `EINVAL`，而 Zig 0.17 的 `std.Thread.spawn` 把 `.INVAL` 写成 `unreachable` →
+/// **进程直接 panic**（栈回溯落在 `Thread.zig:780`，报文只有「reached unreachable code」，极难查）。
+/// 1 MiB 实测正常；Windows 上原来的 128/256 KiB 照旧（`CreateThread` 没这个限制）。
+pub const thread_stack_size: usize = if (builtin.os.tag == .windows) 128 * 1024 else 1024 * 1024;
+/// 线程池 worker 的栈尺寸（同一口径；Windows 上比默认值大一点，Linux 上 1 MiB）。
+pub const worker_thread_stack_size: usize = if (builtin.os.tag == .windows) 256 * 1024 else 1024 * 1024;
+
 const is_zig_016_or_newer = builtin.zig_version.minor >= 16;
 var current_io_override: ?std.Io = null;
 
