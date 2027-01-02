@@ -196,7 +196,7 @@ test "退出标志：信号处理器置位后主循环能看见（模拟真实�
         try std.testing.expectEqual(@as(i32, 1), handleWindowsCtrl(CTRL_C));
     } else if (comptime has_posix_signals) {
         handlePosixSignal(if (@typeInfo(SigArg) == .@"enum")
-            @as(SigArg, @enumFromInt(2)) // SIGINT
+            @as(SigArg, @fromBackingInt(@intCast(2))) // SIGINT
         else
             2);
     } else {
