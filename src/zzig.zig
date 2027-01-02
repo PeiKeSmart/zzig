@@ -34,6 +34,9 @@ pub const HttpEnhanced = @import("http/enhanced.zig");
 
 /// 极简 HTTP/1.1 服务端（监听+线程+上限；鉴权/限流在业务层）
 pub const http_server = @import("http/server.zig");
+/// 明文 HTTP/1.1 **客户端侧**基础件：keep-alive 连接池（带计数）+ 响应头解析 + 读缓冲 +
+/// chunked 增量解码 + 「能不能还池」判定（不含 TLS / h2）
+pub const http_client = @import("http/client.zig");
 /// HTTP 流式响应契约（SSE 等 chunked 长连接）
 pub const http_stream = @import("http/stream.zig");
 
@@ -531,6 +534,7 @@ test {
     _ = @import("db/http_loopback_test.zig");
     _ = @import("archive/zip.zig");
     _ = @import("http/server.zig");
+    _ = @import("http/client.zig"); // 明文 HTTP/1.1 客户端侧：连接池 + 读缓冲 + 头解析 + chunked（漏了这里则其单测从不执行）
     _ = @import("http/value.zig");
     _ = @import("http/router.zig");
     _ = @import("http/static_files.zig");
