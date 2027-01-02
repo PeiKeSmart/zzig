@@ -491,6 +491,12 @@ pub const odbc = db.odbc;
 /// 动态库加载（Windows 无 `std.DynLib`，嵌入式驱动都走这里）
 pub const dyn = @import("dyn.zig");
 
+/// 退出信号接入（可移植：Windows `SetConsoleCtrlHandler` + POSIX `sigaction`）
+///
+/// 信号只负责「喊停」（置标志），**收尾在主循环里做**；`sleepInterruptible` 让长睡眠
+/// 能被打断（否则 idle 睡 300 秒时按 Ctrl+C 要等 5 分钟才退）。
+pub const shutdown = @import("shutdown.zig");
+
 /// ZIP 归档（store / deflate 两种方法；写多条目 + 读回）
 pub const zip = @import("archive/zip.zig");
 // 跨模块 import（test.zig → zzig 模块）不会收集。build.zig 里 `zzig-module-tests`
@@ -520,6 +526,7 @@ test {
     _ = @import("db/oracle.zig");
     _ = @import("db/odbc.zig");
     _ = @import("dyn.zig");
+    _ = @import("shutdown.zig");
     _ = @import("db/inline.zig");
     _ = @import("db/http_loopback_test.zig");
     _ = @import("archive/zip.zig");

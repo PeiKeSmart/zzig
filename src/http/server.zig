@@ -765,9 +765,25 @@ pub const Server = struct {
         const wake = self.wake_addr;
         self.listener_guard.unlock(self.io);
 
-        var addr = wake orelse return;
-        var stream = addr.connect(self.io, .{ .mode = .stream }) catch return;
+        var addr = wake orelse {
+            logger.warn("[zzig.http] stop()：wake_addr 为空（run 还没把监听口挂上）——没有回连唤醒，" ++
+                "阻塞在 accept 的 run 不会因 stopped 标志自行退出", .{});
+            return;
+        };
+        // 回连唤醒：**单次 connect + 立刻 close**。
+        // 实测（Windows）重试/不 close 反而几乎从不唤醒（见 2027-01-02 决策记录）；
+        // 偶发不生效时由宿主「有上限地等」（不死 `join`）兑平。
+        var stream = addr.connect(self.io, .{ .mode = .stream }) catch |e| {
+            logger.warn("[zzig.http] stop() 回连唤醒失败（{s}）：run 可能仍阻塞在 accept", .{@errorName(e)});
+            return;
+        };
         stream.close(self.io);
+        _ = &stream;
+    }
+
+    /// 当前在途连接数（供宿主做「停止监听后等在途请求跑完」的有上限等待，不要死等）。
+    pub fn activeConnections(self: *const Server) usize {
+        return self.active.load(.acquire);
     }
 
     fn connMain(self: *Server, stream: std.Io.net.Stream) void {
