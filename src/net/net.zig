@@ -155,10 +155,17 @@ pub fn parseCidr(cidr: []const u8) !CidrInfo {
         @as(u32, octets[3]);
 
     // 计算网络地址和主机数量
-    const host_bits: u5 = @intCast(32 - prefix_len);
-    const mask: u32 = if (prefix_len == 0) 0 else ~@as(u32, 0) << host_bits;
+    // 注意：`/0` 时 `32 - prefix_len = 32` 装不进 u5（此前直接 panic：integer does not fit in
+    // destination type —— Pek.ZWaf 因此曾自己写了一份 CIDR 解析，2027-01-02 在公共库修掉）
+    const host_bits: u6 = @intCast(32 - prefix_len);
+    const mask: u32 = if (host_bits == 32) 0 else ~@as(u32, 0) << @intCast(host_bits);
     const network_addr = base_ip & mask;
-    const host_count = if (prefix_len == 32) 1 else (@as(u32, 1) << host_bits) - 2; // 排除网络地址和广播地址
+    const host_count: u32 = if (host_bits == 0)
+        1 // 主机路由
+    else if (host_bits == 32)
+        std.math.maxInt(u32) - 1 // 2^32 - 2（排除网络地址和广播地址）
+    else
+        (@as(u32, 1) << @intCast(host_bits)) - 2; // 排除网络地址和广播地址
 
     return CidrInfo{
         .base_ip = network_addr,
@@ -1027,6 +1034,21 @@ test "parseCidr" {
     try std.testing.expectEqual(@as(u32, 0xC0A80100), cidr.base_ip); // 192.168.1.0
     try std.testing.expectEqual(@as(u32, 254), cidr.host_count);      // 可用主机数
     try std.testing.expectEqual(@as(u8, 24), cidr.prefix_len);        // 前缀长度
+
+    // 边界：/32（主机路由）与 /0（全部地址）—— 以前 /0 会在 @intCast 上 panic
+    const host = try parseCidr("10.0.0.1/32");
+    try std.testing.expectEqual(@as(u32, 0x0A000001), host.base_ip);
+    try std.testing.expectEqual(@as(u32, 1), host.host_count);
+    try std.testing.expectEqual(@as(u8, 32), host.prefix_len);
+
+    const all = try parseCidr("0.0.0.0/0");
+    try std.testing.expectEqual(@as(u32, 0), all.base_ip);
+    try std.testing.expectEqual(@as(u32, 0xFFFFFFFE), all.host_count);
+    try std.testing.expectEqual(@as(u8, 0), all.prefix_len);
+
+    // 主机位非零的写法被掩掉（10.9.1.2/16 → 10.9.0.0）
+    const masked = try parseCidr("10.9.1.2/16");
+    try std.testing.expectEqual(@as(u32, 0x0A090000), masked.base_ip);
 }
 
 test "ipToString" {
