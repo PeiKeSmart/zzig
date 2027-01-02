@@ -178,12 +178,29 @@ pub const ChunkedDecoder = struct {
         out: *std.ArrayList(u8),
         alloc: std.mem.Allocator,
     ) (Error || std.mem.Allocator.Error)!usize {
+        return self.feedInner(in, out, alloc);
+    }
+
+    /// 只推进状态机、**不收集明文**（给「chunked 是否收全 / 格式对不对」这类判定用，不需要分配器）
+    pub fn feedSkip(self: *ChunkedDecoder, in: []const u8) Error!usize {
+        return self.feedInner(in, null, std.heap.page_allocator) catch |e| switch (e) {
+            error.OutOfMemory => unreachable, // 没有 out 就不会分配
+            else => |x| return x,
+        };
+    }
+
+    fn feedInner(
+        self: *ChunkedDecoder,
+        in: []const u8,
+        out: ?*std.ArrayList(u8),
+        alloc: std.mem.Allocator,
+    ) (Error || std.mem.Allocator.Error)!usize {
         var i: usize = 0;
         while (i < in.len and !self.done) {
             switch (self.state) {
                 .data => {
                     const want: usize = @intCast(@min(self.remaining, in.len - i));
-                    try out.appendSlice(alloc, in[i..][0..want]);
+                    if (out) |o| try o.appendSlice(alloc, in[i..][0..want]);
                     self.total += want;
                     self.remaining -= want;
                     i += want;
@@ -384,6 +401,21 @@ test "ChunkedDecoder 增量解码：一次喂完 / 逐字节喂 / 非法长度" 
         const used = try dec.feed(with_tail, &out, a);
         try testing.expect(dec.done);
         try testing.expectEqual(with_tail.len - "GARBAGE".len, used);
+    }
+    // `feedSkip`：不收集明文、不要分配器，只判「收全了没 / 格式对不对」+ 带 trailer 也算收全
+    {
+        var dec: ChunkedDecoder = .{};
+        try testing.expectEqual(raw.len, try dec.feedSkip(raw));
+        try testing.expect(dec.done);
+        try testing.expectEqual(@as(u64, 11), dec.total);
+
+        var d2: ChunkedDecoder = .{};
+        try testing.expect(!blk: {
+            _ = d2.feedSkip("5\r\nhel") catch break :blk false;
+            break :blk d2.done;
+        });
+        var d3: ChunkedDecoder = .{};
+        try testing.expectError(error.InvalidChunked, d3.feedSkip("zz\r\n"));
     }
 }
 

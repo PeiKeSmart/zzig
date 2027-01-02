@@ -8,8 +8,10 @@
 //!
 //! 边界（只做 ACME 需要的）：
 //! - 只支持 `https://`；TLS 走 `zzig.tls_client`（**CA 校验证书链 + 主机名**，SNI = URL 主机名）；
-//! - HTTP/1.1、`Connection: close`（每个请求一条连接，不池化）；
+//! - HTTP/1.1、`Connection: close`（每个请求一条连接，不池化 —— ACME 一次签发也就十来个请求、
+//!   几十天一次，池化没有收益；而且「逐地址试连」本身就是每请求一次的逻辑）；
 //! - 响应体三种：`Content-Length` / `Transfer-Encoding: chunked` / 读到 EOF；`HEAD` 无体；
+//! - 头解析 / chunked 解码 / 完整性判定**直接用 `http/client.zig`**（§47 下沉：同一份解析不再写第三遍）。
 //! - 不跟重定向、不发压缩、响应体上限 `max_body_bytes`（超限 `error.AcmeResponseTooLarge`）；
 //! - 不设超时（由调用方的并发 / 定时器层控制，库内不 sleep）。
 
@@ -17,6 +19,7 @@ const std = @import("std");
 const acme = @import("acme.zig");
 const tls_client = @import("../db/tls_client.zig");
 const net_connect = @import("../net/connect.zig");
+const http_client = @import("../http/client.zig");
 
 pub const Options = struct {
     user_agent: []const u8 = "zzig.pki/1.0 (ACME client)",
@@ -219,19 +222,13 @@ fn parseHeadMeta(raw: []const u8, method: acme.Method) ?HeadMeta {
     const head_end = i + 4;
 
     var meta = HeadMeta{ .head_end = head_end, .complete = false };
-    var it = std.mem.splitSequence(u8, raw[0 .. head_end - 4], "\r\n");
-    _ = it.next(); // 状态行
-    while (it.next()) |line| {
-        if (line.len == 0) continue;
-        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
-        const name = std.mem.trim(u8, line[0..colon], " \t");
-        const value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-            meta.content_length = std.fmt.parseInt(usize, value, 10) catch null;
-        } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
-            if (asciiContainsIgnoreCase(value, "chunked")) meta.chunked = true;
-        }
-    }
+    // 头字段解析用公共库（§47）：content-length / transfer-encoding 的口径只有一处
+    const h = http_client.parseHead(raw[0..head_end]) catch {
+        // 状态行本身不合法：头是「收全了」，但没法判完整 —— 交给 parseResponse 报 BadHttpResponse
+        return meta;
+    };
+    meta.content_length = if (h.content_length) |cl| std.math.cast(usize, cl) else null;
+    meta.chunked = h.chunked;
 
     const body = raw[head_end..];
     if (method == .HEAD) {
@@ -246,60 +243,33 @@ fn parseHeadMeta(raw: []const u8, method: acme.Method) ?HeadMeta {
     return meta;
 }
 
-fn asciiContainsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (haystack.len < needle.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-/// chunked 正文是否已经收全（见到 `0` 长度块 + 结尾空行）。
+/// chunked 正文是否已经收全（见到 `0` 长度块 + 结尾空行）—— 用公共库的 chunked 状态机判（§47），
+/// 不再自己扫一遍（老实现遇到 chunk 扩展 / trailer 的处理口径与状态机不一致）
 fn chunkedComplete(data: []const u8) bool {
-    var i: usize = 0;
-    while (true) {
-        const eol = std.mem.indexOfPos(u8, data, i, "\r\n") orelse return false;
-        const line = data[i..eol];
-        const size_part = if (std.mem.indexOfScalar(u8, line, ';')) |semi| line[0..semi] else line;
-        const size = std.fmt.parseInt(usize, std.mem.trim(u8, size_part, " \t"), 16) catch return false;
-        i = eol + 2;
-        if (size == 0) return std.mem.indexOfPos(u8, data, i, "\r\n") != null;
-        if (i + size + 2 > data.len) return false;
-        i += size + 2;
-    }
+    var dec = http_client.ChunkedDecoder{};
+    _ = dec.feedSkip(data) catch return false;
+    return dec.done;
 }
 
 fn dechunkAlloc(a: std.mem.Allocator, data: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    var i: usize = 0;
-    while (i < data.len) {
-        const eol = std.mem.indexOfPos(u8, data, i, "\r\n") orelse return error.BadChunk;
-        const line = data[i..eol];
-        const size_part = if (std.mem.indexOfScalar(u8, line, ';')) |semi| line[0..semi] else line;
-        const size = std.fmt.parseInt(usize, std.mem.trim(u8, size_part, " \t"), 16) catch return error.BadChunk;
-        i = eol + 2;
-        if (size == 0) break;
-        if (i + size > data.len) return error.BadChunk;
-        try out.appendSlice(a, data[i .. i + size]);
-        i += size;
-        if (i + 2 <= data.len and data[i] == '\r' and data[i + 1] == '\n') i += 2;
-    }
+    var dec = http_client.ChunkedDecoder{};
+    _ = dec.feed(data, &out, a) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidChunked, error.LineTooLong => return error.BadChunk,
+    };
     return try out.toOwnedSlice(a);
 }
 
 /// 把「完整 raw 响应」解成 `acme.Response`（纯函数，可单测）。
 pub fn parseResponse(a: std.mem.Allocator, raw: []const u8, meta: HeadMeta, method: acme.Method, max_body: usize) !acme.Response {
     const head = raw[0 .. meta.head_end - 4];
+    // 状态行交给公共库（§47）：`parseHead` 失败 = 不是合法 HTTP 响应
+    const parsed = http_client.parseHead(head) catch return error.BadHttpResponse;
+    const status = parsed.status;
     var it = std.mem.splitSequence(u8, head, "\r\n");
-    const status_line = it.next() orelse return error.BadHttpResponse;
-
-    var sp = std.mem.splitScalar(u8, status_line, ' ');
-    _ = sp.next() orelse return error.BadHttpResponse;
-    const code_str = sp.next() orelse return error.BadHttpResponse;
-    const status = std.fmt.parseInt(u16, code_str, 10) catch return error.BadHttpResponse;
+    _ = it.next();
 
     var headers: std.ArrayList(acme.Header) = .empty;
     errdefer {
