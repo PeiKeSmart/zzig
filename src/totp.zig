@@ -56,7 +56,13 @@ pub fn randomSecret(allocator: std.mem.Allocator, io: std.Io, nbytes: usize) ![]
 
 /// base32 编码（RFC 4648 字母表，**不带 `=` 填充**，大写）。
 pub fn encodeBase32(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
-    const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    return encodeBase32Alpha(allocator, data, "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567");
+}
+
+/// base32 编码，**自定义 32 字符字母表**（不带 `=` 填充）。
+/// 典型用途：DNS NSEC3 的 owner 名要 RFC 4648 §7 的「扩展十六进制」（`0-9A-V`，见 `encodeBase32Hex`）。
+pub fn encodeBase32Alpha(allocator: std.mem.Allocator, data: []const u8, alphabet: []const u8) ![]u8 {
+    if (alphabet.len != 32) return error.InvalidBase32Alphabet;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.ensureTotalCapacity(allocator, (data.len * 8 + 4) / 5);
@@ -77,6 +83,12 @@ pub fn encodeBase32(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
         try out.append(allocator, alphabet[idx]);
     }
     return out.toOwnedSlice(allocator);
+}
+
+/// base32hex（RFC 4648 §7「扩展十六进制」：字母表 `0-9A-V`，不带填充，大写）。
+/// DNS NSEC3 的 hashed owner name 用它（调用方按需转小写）。
+pub fn encodeBase32Hex(allocator: std.mem.Allocator, data: []const u8) ![]u8 {
+    return encodeBase32Alpha(allocator, data, "0123456789ABCDEFGHIJKLMNOPQRSTUV");
 }
 
 /// base32 解码（忽略大小写、空格与连字符；接受带 `=` 填充的输入）。
@@ -363,6 +375,19 @@ test "totp：base32 编解码往返（无填充、忽略大小写与分隔符）
     try testing.expectEqualStrings(raw, try decodeBase32(a, "gezd gnbv-gy3t qojq gezd gnbv gy3t qojq"));
     try testing.expectError(error.InvalidBase32, decodeBase32(a, "!!!!"));
     try testing.expectError(error.EmptySecret, decodeBase32(a, "  "));
+}
+
+test "totp：base32hex（RFC 4648 §7 扩展十六进制，NSEC3 用）" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // RFC 4648 §10 的向量：BASE32-HEX("foobar") = "CPNMUOJ1E8"（无填充、大写）；"f" → "CO"
+    try testing.expectEqualStrings("CPNMUOJ1E8", try encodeBase32Hex(a, "foobar"));
+    try testing.expectEqualStrings("CO", try encodeBase32Hex(a, "f"));
+    try testing.expectEqualStrings("CPNG", try encodeBase32Hex(a, "fo"));
+    // 字母表长度不对要给错
+    try testing.expectError(error.InvalidBase32Alphabet, encodeBase32Alpha(a, "x", "0123"));
 }
 
 test "totp：RFC 6238 附录 B 测试向量（SHA1/SHA256/SHA512）" {
