@@ -12,6 +12,7 @@ pub const pem = @import("pem.zig");
 pub const x509 = @import("x509.zig");
 pub const jws = @import("jws.zig");
 pub const csr = @import("csr.zig");
+pub const certbuild = @import("certbuild.zig");
 pub const keyvault = @import("keyvault.zig");
 pub const renewal = @import("renewal.zig");
 pub const acme = @import("acme.zig");
@@ -26,6 +27,7 @@ test {
     _ = x509;
     _ = jws;
     _ = csr;
+    _ = certbuild;
     _ = keyvault;
     _ = renewal;
     _ = acme;
