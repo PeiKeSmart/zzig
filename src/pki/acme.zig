@@ -43,6 +43,25 @@ pub const Transport = struct {
     call: *const fn (ctx: *anyopaque, a: std.mem.Allocator, req: Request) anyerror!Response,
 };
 
+/// 解析 `Retry-After`（RFC 9110 §10.2.3）—— **只认「整数秒」写法**；
+/// HTTP-date 写法与垃圾一律返回 `null`（调用方退回自己的退避：1s、2s…）。
+///
+/// 为什么只认秒：ACME 的 429 / 503 都是服务器自己算的「几秒后再来」，见到的都是整数秒；
+/// HTTP-date 要解析 IMF-fixdate + 时钟对齐，收益低、易错。
+pub fn retryAfterSecs(resp: Response) ?u32 {
+    const v = resp.header("Retry-After") orelse return null;
+    const t = std.mem.trim(u8, v, " \t\r\n");
+    if (t.len == 0) return null;
+    return std.fmt.parseInt(u32, t, 10) catch null;
+}
+
+/// 睡觉的可注入接口：`acme.Client` 自己不带 io / 定时器（纯协议层，方便单测）
+pub const Sleeper = struct {
+    ctx: *anyopaque,
+    /// 睡 `ms` 毫秒（实现里就是 `zzig.compat.sleep` / 测试里记数组）
+    sleep_ms: *const fn (ctx: *anyopaque, ms: u32) void,
+};
+
 pub const Error = error{
     AcmeBadStatus,
     AcmeBadJson,
@@ -127,6 +146,12 @@ pub const Client = struct {
     kid: ?[]const u8 = null,
     /// 最近一次失败的说明（做什么 + 为什么 + 上下文），日志直接用
     last_error: []const u8 = "",
+    /// §57：**429 / 503 时按 `Retry-After` 退避再试**。`null` = 不退避（行为与以前一模一样）
+    sleeper: ?Sleeper = null,
+    /// 单次退避的上限（秒）：`Retry-After` 再大也只睡这么多（别被对端指挥着睡一小时）
+    retry_after_cap_secs: u32 = 30,
+    /// 一条请求最多因 429 / 503 退避重试几次（退避完还失败就把响应交给上层判错）
+    retry_after_max: u8 = 2,
 
     pub fn init(backing: std.mem.Allocator, t: Transport, directory_url: []const u8, kp: KeyPair) !Client {
         // 注意：不能在结构体字面量里「先拷 .arena 再分配」——字段按顺序求值，
@@ -245,10 +270,14 @@ pub const Client = struct {
         return d;
     }
 
-    /// 发一次 JWS POST；`badNonce` 时自动重试一次（RFC 8555 §6.5）。
+    /// 发一次 JWS POST。两种自动重试（**各记各的**，互不挤占）：
+    /// - `badNonce`（RFC 8555 §6.5）：重签一次（换新 nonce）；
+    /// - §57 **429 / 503（限流）**：有 `sleeper` 就按 `Retry-After`（缺则 1s、2s…）**先睡再重签**，
+    ///   最多 `retry_after_max` 次；单次睡眠不超过 `retry_after_cap_secs`。
     fn post(self: *Client, url: []const u8, payload_json: []const u8, use_jwk: bool) !Response {
-        var attempt: usize = 0;
-        while (true) : (attempt += 1) {
+        var nonce_retried = false;
+        var rate_retries: u8 = 0;
+        while (true) {
             const nonce = try self.takeNonce();
             const signed = try jws.signFlattened(self.a(), self.kp, .{
                 .url = url,
@@ -263,7 +292,24 @@ pub const Client = struct {
                 .content_type = "application/jose+json",
             });
             try self.absorbNonce(resp);
-            if (resp.status >= 400 and attempt == 0 and isBadNonce(resp.body)) continue;
+            if (resp.status >= 400 and !nonce_retried and isBadNonce(resp.body)) {
+                nonce_retried = true;
+                continue;
+            }
+            if (resp.status == 429 or resp.status == 503) {
+                if (self.sleeper) |sl| {
+                    if (rate_retries < self.retry_after_max) {
+                        const want = retryAfterSecs(resp) orelse (@as(u32, 1) << @as(u5, @intCast(rate_retries)));
+                        const wait = @min(want, self.retry_after_cap_secs);
+                        std.log.warn("ACME 请求被限流（HTTP {d}）：等 {d}s 后重试（第 {d}/{d} 次；url={s}）", .{
+                            resp.status, wait, rate_retries + 1, self.retry_after_max, url,
+                        });
+                        if (wait > 0) sl.sleep_ms(sl.ctx, wait * 1000);
+                        rate_retries += 1;
+                        continue;
+                    }
+                }
+            }
             return resp;
         }
     }
@@ -628,6 +674,103 @@ const Fake = struct {
         return .{ .ctx = self, .call = call };
     }
 };
+
+/// §57 用的假传输：前 `n_429` 次 POST 回 429（带 `Retry-After`），之后回 200 空体
+const RetryFake = struct {
+    n_429: usize = 2,
+    retry_after: []const u8 = "2",
+    posts: usize = 0,
+    /// 记下 sleeper 每次睡了多少毫秒（最多记 8 次）
+    sleeps: [8]u32 = @splat(0),
+    n_sleeps: usize = 0,
+
+    fn sleepMs(ctx: *anyopaque, ms: u32) void {
+        const self: *RetryFake = @ptrCast(@alignCast(ctx));
+        if (self.n_sleeps < self.sleeps.len) self.sleeps[self.n_sleeps] = ms;
+        self.n_sleeps += 1;
+    }
+
+    fn sleeper(self: *RetryFake) Sleeper {
+        return .{ .ctx = @ptrCast(self), .sleep_ms = sleepMs };
+    }
+
+    fn call(ctx: *anyopaque, alloc: std.mem.Allocator, req: Request) anyerror!Response {
+        const self: *RetryFake = @ptrCast(@alignCast(ctx));
+        const nonce = try alloc.dupe(u8, "n-1");
+        var hs: std.ArrayListUnmanaged(Header) = .empty;
+        try hs.append(alloc, .{ .name = "Replay-Nonce", .value = nonce });
+        if (req.method == .POST) {
+            self.posts += 1;
+            if (self.posts <= self.n_429) {
+                try hs.append(alloc, .{ .name = "Retry-After", .value = try alloc.dupe(u8, self.retry_after) });
+                return .{ .status = 429, .body = try alloc.dupe(u8, "{\"type\":\"urn:ietf:params:acme:error:rateLimited\"}"), .headers = hs.items };
+            }
+            return .{ .status = 201, .body = try alloc.dupe(u8, "{}"), .headers = hs.items };
+        }
+        if (req.method == .GET) {
+            // 目录（ensureDirectory 要 newNonce / newAccount / newOrder）
+            const dir_json = "{\"newNonce\":\"https://acme.test/new-nonce\",\"newAccount\":\"https://acme.test/new-account\",\"newOrder\":\"https://acme.test/new-order\"}";
+            return .{ .status = 200, .headers = hs.items, .body = try alloc.dupe(u8, dir_json) };
+        }
+        return .{ .status = 200, .body = try alloc.dupe(u8, "{}"), .headers = hs.items };
+    }
+
+    fn transport(self: *RetryFake) Transport {
+        return .{ .ctx = @ptrCast(self), .call = call };
+    }
+};
+
+test "§57 429 + Retry-After：退避后重签重试（sleeper 收到 2000ms），次数有上限" {
+    const a = std.testing.allocator;
+    const kp = testutil.testKeyPair();
+
+    var fake = RetryFake{ .n_429 = 2, .retry_after = "2" };
+    var client = try Client.init(a, fake.transport(), "https://acme.test/dir", kp);
+    defer client.deinit();
+    client.sleeper = fake.sleeper();
+
+    // 前两次 429，第三次 201 → post 应该睡两次（各 2000ms）然后成功
+    const resp = try client.post("https://acme.test/new-order", "{}", true);
+    try std.testing.expectEqual(@as(u16, 201), resp.status);
+    try std.testing.expectEqual(@as(usize, 3), fake.posts);
+    try std.testing.expectEqual(@as(usize, 2), fake.n_sleeps);
+    try std.testing.expectEqual(@as(u32, 2000), fake.sleeps[0]);
+    try std.testing.expectEqual(@as(u32, 2000), fake.sleeps[1]);
+
+    // 单次睡眠有上限：Retry-After: 999 也只睡 retry_after_cap_secs
+    var fake2 = RetryFake{ .n_429 = 1, .retry_after = "999" };
+    var c2 = try Client.init(a, fake2.transport(), "https://acme.test/dir", kp);
+    defer c2.deinit();
+    c2.sleeper = fake2.sleeper();
+    c2.retry_after_cap_secs = 5;
+    const r2 = try c2.post("https://acme.test/new-order", "{}", true);
+    try std.testing.expectEqual(@as(u16, 201), r2.status);
+    try std.testing.expectEqual(@as(u32, 5000), fake2.sleeps[0]);
+
+    // 没有 sleeper（其它消费方没装）：不退避，直接把 429 交给上层
+    var fake3 = RetryFake{ .n_429 = 1, .retry_after = "1" };
+    var c3 = try Client.init(a, fake3.transport(), "https://acme.test/dir", kp);
+    defer c3.deinit();
+    const r3 = try c3.post("https://acme.test/new-order", "{}", true);
+    try std.testing.expectEqual(@as(u16, 429), r3.status);
+    try std.testing.expectEqual(@as(usize, 1), fake3.posts);
+}
+
+test "§57 retryAfterSecs：只认整数秒（HTTP-date / 垃圾 / 缺头 = null）" {
+    const a = std.testing.allocator;
+    var hs: [1]Header = undefined;
+
+    hs[0] = .{ .name = "Retry-After", .value = " 7 " };
+    try std.testing.expectEqual(@as(?u32, 7), retryAfterSecs(.{ .status = 429, .body = try a.dupe(u8, ""), .headers = hs[0..1] }));
+
+    hs[0] = .{ .name = "retry-after", .value = "Wed, 21 Oct 2015 07:28:00 GMT" };
+    try std.testing.expectEqual(@as(?u32, null), retryAfterSecs(.{ .status = 429, .body = try a.dupe(u8, ""), .headers = hs[0..1] }));
+
+    hs[0] = .{ .name = "Retry-After", .value = "" };
+    try std.testing.expectEqual(@as(?u32, null), retryAfterSecs(.{ .status = 429, .body = try a.dupe(u8, ""), .headers = hs[0..1] }));
+
+    try std.testing.expectEqual(@as(?u32, null), retryAfterSecs(.{ .status = 429, .body = try a.dupe(u8, ""), .headers = &.{} }));
+}
 
 test "acme: 辅助函数（keyAuthorization / DNS-01 值 / 记录名）" {
     const a = std.testing.allocator;
